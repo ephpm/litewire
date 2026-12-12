@@ -48,8 +48,67 @@ fn rewrite_top_to_limit(query: &mut sqlparser::ast::Query) {
     }
 }
 
-/// Map T-SQL types to SQLite affinities.
+/// Map a T-SQL type for storage: preserve the declared type under the
+/// faithful capture policy (default), else collapse to the SQLite affinity.
 fn rewrite_data_type(dt: &DataType) -> DataType {
+    let collapsed = collapse_data_type(dt);
+    if crate::types::faithful_capture()
+        && let Some(text) = faithful_tds(dt)
+    {
+        let today = crate::types::Affinity::of_data_type(&collapsed);
+        return crate::types::raw_type(&crate::types::anchored(&text, today));
+    }
+    collapsed
+}
+
+/// The faithful T-SQL declared-type text for preserved types, or `None` for
+/// types that still collapse (integers, floats). Integer widths collapse so an
+/// integer PK stays a SQLite rowid alias.
+#[must_use]
+fn faithful_tds(dt: &DataType) -> Option<String> {
+    use sqlparser::ast::{BinaryLength, CharacterLength};
+
+    fn char_len(name: &str, len: Option<&CharacterLength>) -> String {
+        match len {
+            Some(CharacterLength::IntegerLength { length, .. }) => format!("{name}({length})"),
+            _ => name.to_string(),
+        }
+    }
+
+    let text = match dt {
+        DataType::Char(len) | DataType::Character(len) => char_len("char", len.as_ref()),
+        DataType::Varchar(len) => char_len("varchar", len.as_ref()),
+        DataType::Nvarchar(len) => char_len("nvarchar", len.as_ref()),
+        DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
+            format!("decimal{info}")
+        }
+        DataType::Binary(n) => n.map_or_else(|| "binary".to_string(), |n| format!("binary({n})")),
+        DataType::Varbinary(len) => match len {
+            Some(BinaryLength::IntegerLength { length }) => format!("varbinary({length})"),
+            Some(BinaryLength::Max) => "varbinary(max)".to_string(),
+            None => "varbinary".to_string(),
+        },
+        DataType::Bit(n) => n.map_or_else(|| "bit".to_string(), |n| format!("bit({n})")),
+        DataType::Date => "date".to_string(),
+        DataType::Datetime(p) => {
+            p.map_or_else(|| "datetime".to_string(), |p| format!("datetime({p})"))
+        }
+        DataType::Time(p, _) => p.map_or_else(|| "time".to_string(), |p| format!("time({p})")),
+        DataType::Custom(name, _) => match name.to_string().to_ascii_uppercase().as_str() {
+            "UNIQUEIDENTIFIER" => "uniqueidentifier".to_string(),
+            "MONEY" => "money".to_string(),
+            "SMALLMONEY" => "smallmoney".to_string(),
+            "IMAGE" => "image".to_string(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// Collapse a T-SQL type to its SQLite storage affinity (pre-fidelity
+/// behaviour; the `affinity` policy and non-preserved types fall back here).
+fn collapse_data_type(dt: &DataType) -> DataType {
     match dt {
         DataType::TinyInt(_)
         | DataType::SmallInt(_)
@@ -119,8 +178,12 @@ mod tests {
         let results = translate("CREATE TABLE t (name NVARCHAR(255))", Dialect::TDS).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("NVARCHAR"), "NVARCHAR not rewritten: {sql}");
-        assert!(upper.contains("TEXT"), "no TEXT found: {sql}");
+        // Type fidelity: `nvarchar(255)` preserved verbatim (already TEXT
+        // affinity — its name contains `CHAR` — so it needs no anchor).
+        assert!(
+            upper.contains("NVARCHAR(255)"),
+            "nvarchar length lost: {sql}"
+        );
     }
 
     #[test]
@@ -128,11 +191,9 @@ mod tests {
         let results = translate("CREATE TABLE t (data VARBINARY(MAX))", Dialect::TDS).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(
-            !upper.contains("VARBINARY"),
-            "VARBINARY not rewritten: {sql}"
-        );
-        assert!(upper.contains("BLOB"), "no BLOB found: {sql}");
+        // Type fidelity: `varbinary(max)` preserved behind a `BLOB` anchor.
+        assert!(upper.contains("VARBINARY"), "varbinary lost: {sql}");
+        assert!(upper.contains("BLOB"), "no BLOB anchor: {sql}");
     }
 
     #[test]
@@ -140,8 +201,9 @@ mod tests {
         let results = translate("CREATE TABLE t (created DATETIME)", Dialect::TDS).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("DATETIME"), "DATETIME not rewritten: {sql}");
-        assert!(upper.contains("TEXT"), "no TEXT found: {sql}");
+        // Type fidelity: `datetime` preserved behind a `TEXT` affinity anchor.
+        assert!(upper.contains("DATETIME"), "datetime lost: {sql}");
+        assert!(upper.contains("TEXT"), "no TEXT anchor: {sql}");
     }
 
     #[test]
@@ -188,8 +250,9 @@ mod tests {
         let results = translate("CREATE TABLE t (active BIT)", Dialect::TDS).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("BIT"), "BIT not rewritten: {sql}");
-        assert!(upper.contains("INTEGER"), "no INTEGER found: {sql}");
+        // Type fidelity: `bit` preserved behind an `INTEGER` affinity anchor.
+        assert!(upper.contains("BIT"), "bit lost: {sql}");
+        assert!(upper.contains("INTEGER"), "no INTEGER anchor: {sql}");
     }
 
     #[test]
@@ -197,8 +260,9 @@ mod tests {
         let results = translate("CREATE TABLE t (price MONEY)", Dialect::TDS).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("MONEY"), "MONEY not rewritten: {sql}");
-        assert!(upper.contains("REAL"), "no REAL found: {sql}");
+        // Type fidelity: `money` preserved behind a `REAL` affinity anchor.
+        assert!(upper.contains("MONEY"), "money lost: {sql}");
+        assert!(upper.contains("REAL"), "no REAL anchor: {sql}");
     }
 
     #[test]
@@ -206,11 +270,12 @@ mod tests {
         let results = translate("CREATE TABLE t (id UNIQUEIDENTIFIER)", Dialect::TDS).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
+        // Type fidelity: `uniqueidentifier` preserved behind a `TEXT` anchor.
         assert!(
-            !upper.contains("UNIQUEIDENTIFIER"),
-            "UNIQUEIDENTIFIER not rewritten: {sql}"
+            upper.contains("UNIQUEIDENTIFIER"),
+            "uniqueidentifier lost: {sql}"
         );
-        assert!(upper.contains("TEXT"), "no TEXT found: {sql}");
+        assert!(upper.contains("TEXT"), "no TEXT anchor: {sql}");
     }
 
     #[test]
@@ -218,8 +283,9 @@ mod tests {
         let results = translate("CREATE TABLE t (photo IMAGE)", Dialect::TDS).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("IMAGE"), "IMAGE not rewritten: {sql}");
-        assert!(upper.contains("BLOB"), "no BLOB found: {sql}");
+        // Type fidelity: `image` preserved behind a `BLOB` affinity anchor.
+        assert!(upper.contains("IMAGE"), "image lost: {sql}");
+        assert!(upper.contains("BLOB"), "no BLOB anchor: {sql}");
     }
 
     #[test]

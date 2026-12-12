@@ -966,7 +966,8 @@ mod tests {
             [
                 "ALTER TABLE login ADD COLUMN tied_to INTEGER",
                 "ALTER TABLE login ADD COLUMN app INTEGER",
-                "ALTER TABLE login ADD COLUMN paypal TEXT",
+                // Type fidelity: the varchar length is preserved.
+                "ALTER TABLE login ADD COLUMN paypal varchar(100)",
             ]
         );
         let v = sqls("ALTER TABLE lists ADD (a DECIMAL(10, 2) DEFAULT '0.00', b TEXT)");

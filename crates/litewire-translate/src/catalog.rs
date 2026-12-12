@@ -57,53 +57,82 @@ pub(crate) fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// The SQLite expressions mapping a column's *stored* type to the MySQL type
-/// the catalog reports — `DATA_TYPE` is the bare type name, `COLUMN_TYPE` the
-/// full one (MySQL reports both; here they differ only for `tinyint(1)`).
+/// The SQLite expression that recovers a column's **declared type** from its
+/// stored `pragma_table_info.type`, implementing the resolver's lookup order
+/// (design §6.3) in SQL so `information_schema` and `SHOW [FULL] COLUMNS`
+/// report what the app declared.
 ///
-/// litewire collapses every column to a SQLite storage affinity at CREATE time
-/// (`mysql::rewrite_data_type`), so by the time the catalog sees a column its
-/// stored type is only `INTEGER` / `REAL` / `TEXT` / `BLOB` — the original
-/// width, `DECIMAL(p,s)` precision/scale, `UNSIGNED`, and `ENUM`/`SET` members
-/// are gone and cannot be reported. Integer affinity therefore maps to
-/// `bigint`, real to `double`, and text/blob to `longtext` / `longblob` (the
-/// latter so clients apply no length cap — WordPress's `wpdb` reads this for
-/// its charset/length checks). The one exception is `tinyint(1)`, which
-/// `rewrite_data_type` deliberately preserves (MySQL's boolean idiom; ORMs
-/// detect it by that exact spelling).
-///
-/// The boolean carve-out matches both `TINYINT(1)` and bare `TINYINT` because
-/// the two embedded engines store the declared type differently: rusqlite
-/// (real SQLite) keeps the declaration verbatim, so `pragma_table_info.type`
-/// is `TINYINT(1)`; Turso re-parses and normalizes it, dropping the width, so
-/// the pragma type comes back as bare `TINYINT` (the stored DDL still shows
-/// `TINYINT (1)`). Matching bare `TINYINT` is safe because `rewrite_data_type`
-/// flattens every non-boolean integer type to `INTEGER`, so the only stored
-/// type whose name is `TINYINT`/`TINYINT(1)` is the boolean rewrite — neither
-/// spelling can collide with an ordinary integer column on either engine.
-const DATA_TYPE: &str = "CASE \
-    WHEN upper(p.type) IN ('TINYINT(1)', 'TINYINT') THEN 'tinyint' \
-    WHEN upper(p.type) LIKE '%INT%' THEN 'bigint' \
-    WHEN upper(p.type) IN ('REAL', 'DOUBLE', 'FLOAT', 'NUMERIC', 'DECIMAL') THEN 'double' \
-    WHEN upper(p.type) LIKE '%BLOB%' THEN 'longblob' \
-    WHEN upper(p.type) LIKE '%CHAR%' OR upper(p.type) LIKE '%CLOB%' OR upper(p.type) LIKE '%TEXT%' THEN 'longtext' \
-    WHEN p.type = '' THEN 'longtext' \
-    ELSE lower(p.type) END";
+/// Type fidelity ([`crate::types`]) preserves the declared type into the
+/// stored schema — verbatim (`char(36)`, `varchar(255)`), or behind an
+/// affinity anchor word when a verbatim type would resolve to a different
+/// SQLite affinity (`BLOB binary(16)`, `TEXT datetime`, `REAL decimal(10,2)`).
+/// This expression strips any such anchor. A *bare* affinity word
+/// (`INTEGER`/`REAL`/`TEXT`/`BLOB`/`NUMERIC`) or an empty type carries no
+/// declared type — every pre-fidelity (collapsed) column, and still every
+/// integer/float/text/blob under the current policy — and yields `''`, routing
+/// [`FALLBACK_TYPE`] to today's representative MySQL type.
+const EFFECTIVE_TYPE: &str = "(CASE \
+    WHEN p.type = '' THEN '' \
+    WHEN upper(p.type) IN ('INTEGER', 'REAL', 'TEXT', 'BLOB', 'NUMERIC') THEN '' \
+    WHEN upper(p.type) LIKE 'TEXT %' THEN substr(p.type, 6) \
+    WHEN upper(p.type) LIKE 'BLOB %' THEN substr(p.type, 6) \
+    WHEN upper(p.type) LIKE 'REAL %' THEN substr(p.type, 6) \
+    WHEN upper(p.type) LIKE 'INTEGER %' THEN substr(p.type, 9) \
+    WHEN upper(p.type) LIKE 'NUMERIC %' THEN substr(p.type, 9) \
+    ELSE p.type END)";
 
-/// See [`DATA_TYPE`]. Identical except `tinyint(1)` keeps its width, since
-/// MySQL's `COLUMN_TYPE` is the full declaration (`tinyint(1)`, not `tinyint`).
-const COLUMN_TYPE: &str = "CASE \
-    WHEN upper(p.type) IN ('TINYINT(1)', 'TINYINT') THEN 'tinyint(1)' \
-    WHEN upper(p.type) LIKE '%INT%' THEN 'bigint' \
-    WHEN upper(p.type) IN ('REAL', 'DOUBLE', 'FLOAT', 'NUMERIC', 'DECIMAL') THEN 'double' \
-    WHEN upper(p.type) LIKE '%BLOB%' THEN 'longblob' \
-    WHEN upper(p.type) LIKE '%CHAR%' OR upper(p.type) LIKE '%CLOB%' OR upper(p.type) LIKE '%TEXT%' THEN 'longtext' \
-    WHEN p.type = '' THEN 'longtext' \
-    ELSE lower(p.type) END";
+/// Today's affinity fallback, used when [`EFFECTIVE_TYPE`] is `''` (a bare
+/// storage affinity): integer → `bigint`, real/numeric → `double`, text →
+/// `longtext`, blob → `longblob`. `longtext`/`longblob` keep clients from
+/// applying a length cap (WordPress's `wpdb` reads this).
+const FALLBACK_TYPE: &str = "CASE \
+    WHEN p.type = '' OR upper(p.type) = 'TEXT' THEN 'longtext' \
+    WHEN upper(p.type) = 'INTEGER' THEN 'bigint' \
+    WHEN upper(p.type) IN ('REAL', 'NUMERIC') THEN 'double' \
+    WHEN upper(p.type) = 'BLOB' THEN 'longblob' \
+    ELSE 'longtext' END";
 
-/// SQLite condition: is column `p` text-typed (as [`DATA_TYPE`] sees it)?
-const IS_TEXT: &str = "(upper(p.type) LIKE '%CHAR%' OR upper(p.type) LIKE '%CLOB%' \
-    OR upper(p.type) LIKE '%TEXT%' OR p.type = '')";
+/// MySQL `COLUMN_TYPE` (full declaration, e.g. `char(36)`): the resolved
+/// declared type, or the affinity fallback for a bare type. `tinyint(1)` /
+/// `TINYINT` (the boolean idiom; Turso normalizes away the width) is reported
+/// as `tinyint(1)` so ORMs cast the column to bool.
+fn column_type_expr() -> String {
+    format!(
+        "CASE \
+         WHEN upper(p.type) IN ('TINYINT(1)', 'TINYINT') THEN 'tinyint(1)' \
+         WHEN {EFFECTIVE_TYPE} = '' THEN {FALLBACK_TYPE} \
+         ELSE lower({EFFECTIVE_TYPE}) END"
+    )
+}
+
+/// MySQL `DATA_TYPE` (bare name, e.g. `char`): [`column_type_expr`] with the
+/// `(length)` / `(p,s)` suffix removed.
+fn data_type_expr() -> String {
+    let base = format!(
+        "CASE WHEN instr({EFFECTIVE_TYPE}, '(') > 0 \
+         THEN substr({EFFECTIVE_TYPE}, 1, instr({EFFECTIVE_TYPE}, '(') - 1) \
+         ELSE {EFFECTIVE_TYPE} END"
+    );
+    format!(
+        "CASE \
+         WHEN upper(p.type) IN ('TINYINT(1)', 'TINYINT') THEN 'tinyint' \
+         WHEN {EFFECTIVE_TYPE} = '' THEN {FALLBACK_TYPE} \
+         ELSE lower(trim({base})) END"
+    )
+}
+
+/// SQLite condition: does the column reflect as a character/text type (so it
+/// reports a charset, collation and character length)? Checks the resolved
+/// declared type, not the raw stored type, so an affinity anchor word does not
+/// make `TEXT datetime` look text-typed.
+fn is_text_expr() -> String {
+    format!(
+        "(CASE WHEN {EFFECTIVE_TYPE} = '' THEN (p.type = '' OR upper(p.type) = 'TEXT') \
+         ELSE (upper({EFFECTIVE_TYPE}) LIKE '%CHAR%' OR upper({EFFECTIVE_TYPE}) LIKE '%TEXT%' \
+               OR upper({EFFECTIVE_TYPE}) LIKE '%CLOB%' OR upper({EFFECTIVE_TYPE}) LIKE 'ENUM%' \
+               OR upper({EFFECTIVE_TYPE}) LIKE 'SET%') END)"
+    )
+}
 
 /// The SQLite expression mapping `pragma_table_info`'s `dflt_value` to the
 /// value MySQL reports in `information_schema.COLUMNS.COLUMN_DEFAULT` /
@@ -144,8 +173,14 @@ pub(crate) enum Tables<'a> {
 impl Tables<'_> {
     /// A derived table `m(name, type)` listing the covered tables.
     fn source(self) -> String {
+        // `sqlite_%` is SQLite's own internal namespace; `_litewire_%` is this
+        // feature's type-fidelity overlay (design §5.2). Both are hidden from
+        // every listing surface, exactly as `sqlite_sequence` is — listing
+        // only: CDC/replication carries all tables generically and keeps no
+        // such filter.
         let base = "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') \
-                    AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
+                    AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+                    AND name NOT LIKE '\\_litewire\\_%' ESCAPE '\\'";
         match self {
             Tables::One(t) => format!("({base} AND name = {} COLLATE NOCASE) AS m", sql_str(t)),
             Tables::All => format!("({base}) AS m"),
@@ -182,9 +217,15 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
     let mul = "EXISTS (SELECT 1 FROM pragma_index_list(m.name) AS il \
                JOIN pragma_index_info(il.name) AS ii \
                WHERE ii.seqno = 0 AND ii.name = p.name)";
-    // An INTEGER PRIMARY KEY is SQLite's rowid alias: it auto-assigns.
+    // An INTEGER PRIMARY KEY is SQLite's rowid alias: it auto-assigns. This
+    // reads the *raw* stored type (exactly `INTEGER`), which is correct —
+    // fidelity never stores a preserved type as bare `INTEGER`, and an integer
+    // PK still collapses to `INTEGER` to keep the rowid alias.
     let auto = "p.pk = 1 AND upper(p.type) = 'INTEGER' \
                 AND (SELECT count(*) FROM pragma_table_info(m.name) AS q WHERE q.pk > 0) = 1";
+    let data_type = data_type_expr();
+    let column_type = column_type_expr();
+    let is_text = is_text_expr();
     format!(
         "SELECT 'def' AS TABLE_CATALOG, '{SCHEMA_NAME}' AS TABLE_SCHEMA, \
          m.name COLLATE NOCASE AS TABLE_NAME, \
@@ -192,13 +233,13 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
          p.cid + 1 AS ORDINAL_POSITION, \
          {COLUMN_DEFAULT} AS COLUMN_DEFAULT, \
          CASE WHEN p.\"notnull\" = 1 OR p.pk > 0 THEN 'NO' ELSE 'YES' END AS IS_NULLABLE, \
-         {DATA_TYPE} AS DATA_TYPE, \
-         CASE WHEN {IS_TEXT} THEN 4294967295 END AS CHARACTER_MAXIMUM_LENGTH, \
-         CASE WHEN {IS_TEXT} THEN 4294967295 END AS CHARACTER_OCTET_LENGTH, \
+         {data_type} AS DATA_TYPE, \
+         CASE WHEN {is_text} THEN 4294967295 END AS CHARACTER_MAXIMUM_LENGTH, \
+         CASE WHEN {is_text} THEN 4294967295 END AS CHARACTER_OCTET_LENGTH, \
          NULL AS NUMERIC_PRECISION, NULL AS NUMERIC_SCALE, NULL AS DATETIME_PRECISION, \
-         CASE WHEN {IS_TEXT} THEN 'utf8mb4' END AS CHARACTER_SET_NAME, \
-         CASE WHEN {IS_TEXT} THEN 'utf8mb4_unicode_ci' END AS COLLATION_NAME, \
-         {COLUMN_TYPE} AS COLUMN_TYPE, \
+         CASE WHEN {is_text} THEN 'utf8mb4' END AS CHARACTER_SET_NAME, \
+         CASE WHEN {is_text} THEN 'utf8mb4_unicode_ci' END AS COLLATION_NAME, \
+         {column_type} AS COLUMN_TYPE, \
          CASE WHEN p.pk > 0 THEN 'PRI' WHEN {uni} THEN 'UNI' WHEN {mul} THEN 'MUL' ELSE '' END \
            AS COLUMN_KEY, \
          CASE WHEN {auto} THEN 'auto_increment' ELSE '' END AS EXTRA, \

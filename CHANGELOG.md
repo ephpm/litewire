@@ -10,6 +10,22 @@ the commit that merges this changelog.
 
 ### Changed
 
+- **Type fidelity (shared core).** Declared column types are now preserved
+  into the stored SQLite schema instead of collapsed to an affinity at CREATE
+  time, so `id char(36)` reflects as `char(36)` (not `longtext`) through
+  `information_schema.columns` and `SHOW [FULL] COLUMNS`. The stored **storage
+  affinity is unchanged for every type** — types whose verbatim text would
+  resolve to a different affinity are stored behind an affinity anchor word
+  (`BLOB binary(16)`, `TEXT datetime`, `REAL decimal(10,2)`) that reflection
+  strips. A `_litewire_columns` / `_litewire_tables` overlay (hidden from all
+  table listings, never from CDC) carries what the type grammar cannot
+  (enum/set value lists, source dialect). A per-site `type_fidelity =
+  faithful | affinity` policy (default `faithful`) makes it reversible for new
+  DDL. Integer widths/`unsigned`, the text/blob families, column comments, and
+  the PostgreSQL/T-SQL/Hrana serving surfaces are preserved at capture but not
+  yet served — those land in the follow-up wire PRs. This PR is the shared
+  normaliser, resolver + canonical type model, overlay, and MySQL catalog
+  serving. (type fidelity core)
 - The MySQL frontend writes a session error's **own** code to the wire
   instead of re-classifying its message. Same codes as before for every
   existing error; a duplicate-key message is now shaped once

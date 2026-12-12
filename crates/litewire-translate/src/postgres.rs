@@ -34,8 +34,60 @@ impl VisitorMut for StripLocks {
     }
 }
 
-/// Map PostgreSQL types to SQLite affinities.
+/// Map a PostgreSQL type for storage: preserve the declared type under the
+/// faithful capture policy (default), else collapse to the SQLite affinity.
 fn rewrite_data_type(dt: &DataType) -> DataType {
+    let collapsed = collapse_data_type(dt);
+    if crate::types::faithful_capture()
+        && let Some(text) = faithful_pg(dt)
+    {
+        let today = crate::types::Affinity::of_data_type(&collapsed);
+        return crate::types::raw_type(&crate::types::anchored(&text, today));
+    }
+    collapsed
+}
+
+/// The faithful PostgreSQL declared-type text for preserved types, or `None`
+/// for types that still collapse (integers, floats, serials). Integer widths
+/// collapse so an integer PK stays a SQLite rowid alias.
+#[must_use]
+fn faithful_pg(dt: &DataType) -> Option<String> {
+    use sqlparser::ast::CharacterLength;
+
+    fn char_len(name: &str, len: Option<&CharacterLength>) -> String {
+        match len {
+            Some(CharacterLength::IntegerLength { length, .. }) => format!("{name}({length})"),
+            _ => name.to_string(),
+        }
+    }
+
+    let text = match dt {
+        DataType::Char(len) | DataType::Character(len) => char_len("character", len.as_ref()),
+        DataType::Varchar(len)
+        | DataType::CharacterVarying(len)
+        | DataType::CharVarying(len)
+        | DataType::Nvarchar(len) => char_len("character varying", len.as_ref()),
+        DataType::Uuid => "uuid".to_string(),
+        DataType::Numeric(info) | DataType::Decimal(info) | DataType::Dec(info) => {
+            format!("numeric{info}")
+        }
+        DataType::Bytea => "bytea".to_string(),
+        DataType::Boolean => "boolean".to_string(),
+        DataType::Date => "date".to_string(),
+        DataType::Timestamp(p, _) => {
+            p.map_or_else(|| "timestamp".to_string(), |p| format!("timestamp({p})"))
+        }
+        DataType::Time(p, _) => p.map_or_else(|| "time".to_string(), |p| format!("time({p})")),
+        DataType::JSON => "json".to_string(),
+        DataType::JSONB => "jsonb".to_string(),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// Collapse a PostgreSQL type to its SQLite storage affinity (pre-fidelity
+/// behaviour; the `affinity` policy and non-preserved types fall back here).
+fn collapse_data_type(dt: &DataType) -> DataType {
     match dt {
         DataType::SmallInt(_) | DataType::Int(_) | DataType::BigInt(_) | DataType::Integer(_) => {
             DataType::Integer(None)
@@ -137,8 +189,14 @@ mod tests {
         .unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(upper.contains("REAL"), "no REAL found: {sql}");
-        assert!(!upper.contains("NUMERIC"), "NUMERIC not rewritten: {sql}");
+        // Type fidelity: `numeric(10,2)` is preserved behind a `REAL` affinity
+        // anchor (its verbatim affinity would be NUMERIC, not REAL); `float`
+        // still collapses to `REAL`.
+        assert!(upper.contains("REAL"), "no REAL anchor: {sql}");
+        assert!(
+            upper.contains("NUMERIC(10,2)"),
+            "numeric precision lost: {sql}"
+        );
     }
 
     #[test]
@@ -158,8 +216,9 @@ mod tests {
         let results = translate("CREATE TABLE t (data BYTEA)", Dialect::PostgreSQL).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("BYTEA"), "BYTEA not rewritten: {sql}");
-        assert!(upper.contains("BLOB"), "no BLOB found: {sql}");
+        // Type fidelity: `bytea` preserved behind a `BLOB` affinity anchor.
+        assert!(upper.contains("BYTEA"), "bytea lost: {sql}");
+        assert!(upper.contains("BLOB"), "no BLOB anchor: {sql}");
     }
 
     #[test]
@@ -167,8 +226,9 @@ mod tests {
         let results = translate("CREATE TABLE t (id UUID)", Dialect::PostgreSQL).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("UUID"), "UUID not rewritten: {sql}");
-        assert!(upper.contains("TEXT"), "no TEXT found: {sql}");
+        // Type fidelity: `uuid` preserved behind a `TEXT` affinity anchor.
+        assert!(upper.contains("UUID"), "uuid lost: {sql}");
+        assert!(upper.contains("TEXT"), "no TEXT anchor: {sql}");
     }
 
     #[test]
@@ -176,8 +236,9 @@ mod tests {
         let results = translate("CREATE TABLE t (active BOOLEAN)", Dialect::PostgreSQL).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("BOOLEAN"), "BOOLEAN not rewritten: {sql}");
-        assert!(upper.contains("INTEGER"), "no INTEGER found: {sql}");
+        // Type fidelity: `boolean` preserved behind an `INTEGER` affinity anchor.
+        assert!(upper.contains("BOOLEAN"), "boolean lost: {sql}");
+        assert!(upper.contains("INTEGER"), "no INTEGER anchor: {sql}");
     }
 
     #[test]
@@ -189,10 +250,9 @@ mod tests {
         .unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(
-            !upper.contains("TIMESTAMP"),
-            "TIMESTAMP not rewritten: {sql}"
-        );
+        // Type fidelity: `timestamp`/`date` preserved behind a `TEXT` anchor.
+        assert!(upper.contains("TIMESTAMP"), "timestamp lost: {sql}");
+        assert!(upper.contains("TEXT"), "no TEXT anchor: {sql}");
     }
 
     #[test]
@@ -200,8 +260,9 @@ mod tests {
         let results = translate("CREATE TABLE t (data JSONB)", Dialect::PostgreSQL).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("JSONB"), "JSONB not rewritten: {sql}");
-        assert!(upper.contains("TEXT"), "no TEXT found: {sql}");
+        // Type fidelity: `jsonb` preserved behind a `TEXT` affinity anchor.
+        assert!(upper.contains("JSONB"), "jsonb lost: {sql}");
+        assert!(upper.contains("TEXT"), "no TEXT anchor: {sql}");
     }
 
     #[test]

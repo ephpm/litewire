@@ -291,7 +291,16 @@ byte, turning `'café'` in DDL or in a hinted `SELECT` into `'cafÃ©'`.
 
 **DDL:**
 
-* Column types mapped to SQLite affinities:
+* **Type fidelity** (default; set `type_fidelity = affinity` to restore the
+  old collapse for new DDL). The declared type is preserved into the stored
+  schema and reflected back faithfully — `char(36)` reports `char(36)`, not
+  `longtext` — while the **storage affinity below is unchanged**. Where a
+  verbatim type would resolve to a different SQLite affinity than the mapping
+  below, it is stored behind an affinity anchor word (`BLOB binary(16)`,
+  `TEXT datetime`, `REAL decimal(10,2)`) that reflection strips. Integer
+  widths/`unsigned` and the text/blob families still collapse (an integer PK
+  must stay a rowid alias); enum/set value lists live in the `_litewire_*`
+  overlay. The storage affinities, unchanged:
   * `TINYINT`/`SMALLINT`/`MEDIUMINT`/`INT`/`BIGINT` (incl. `UNSIGNED`) → `INTEGER`
   * `FLOAT`/`DOUBLE`/`DECIMAL`/`NUMERIC` → `REAL`
   * `VARCHAR`/`CHAR`/`TEXT`/`TINYTEXT`/`MEDIUMTEXT`/`LONGTEXT`/`ENUM`/`SET` → `TEXT`
