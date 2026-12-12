@@ -91,7 +91,18 @@ async fn execute_stmt(
             .iter()
             .map(|c| ColResponse {
                 name: c.name.clone(),
-                decltype: c.decltype.clone(),
+                // The backend decltype is SQLite's stored declared type. For
+                // the affinity-anchor cases the capture half stores an anchored
+                // form (e.g. `TEXT datetime`, `BLOB binary(16)`) so SQLite keeps
+                // litewire's chosen affinity. Strip that internal anchor word so
+                // clients see the faithful declared type (`datetime`,
+                // `binary(16)`), never the anchor. Non-anchored types
+                // (`char(36)`, `varchar(255)`, `decimal(10,2)`, `tinyint(1)`)
+                // carry no anchor and pass through unchanged.
+                decltype: c
+                    .decltype
+                    .as_deref()
+                    .map(|d| litewire_translate::types::strip_anchor(d).to_string()),
             })
             .collect();
 
