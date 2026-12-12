@@ -204,13 +204,7 @@ impl MetadataQuery {
                     where_clause(filter.as_ref()),
                 )
             }
-            Self::ShowCreateTable { table } => {
-                format!(
-                    "SELECT name AS \"Table\", sql AS \"Create Table\" FROM sqlite_master \
-                     WHERE type = 'table' AND name = {} COLLATE NOCASE",
-                    sql_str(table)
-                )
-            }
+            Self::ShowCreateTable { table } => catalog::create_table_sql(table),
             Self::ShowIndex { table, filter } => {
                 format!(
                     "SELECT \"Table\", \"Non_unique\", \"Key_name\", \"Seq_in_index\", \

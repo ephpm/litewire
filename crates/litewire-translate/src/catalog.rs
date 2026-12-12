@@ -59,7 +59,8 @@ pub(crate) fn sql_str(s: &str) -> String {
 
 /// The `_litewire_columns` overlay's declared type for this column, or SQL
 /// `NULL` when there is no overlay row. The `o` alias is the `LEFT JOIN` to
-/// [`crate::overlay::OVERLAY_COLUMNS`] that [`column_rows`] establishes.
+/// [`crate::overlay::OVERLAY_COLUMNS`] that [`column_rows`] (and the
+/// `SHOW CREATE TABLE` builder) establish.
 ///
 /// The resolver consults the overlay **first** (design §6.3), and type fidelity
 /// now populates it for every faithfully-captured column — the full declared
@@ -104,9 +105,9 @@ const PRAGMA_EFFECTIVE_TYPE: &str = "(CASE \
 /// have `_litewire_columns AS o` joined (see [`OVERLAY_TYPE`]).
 ///
 /// This is the one place the overlay-first order lives, so it is foundational
-/// and backend-independent: `information_schema.columns`, `SHOW [FULL] COLUMNS`
-/// and `DESCRIBE` all build on it and so reflect faithfully on Turso, where the
-/// bare pragma would have reported `char` for `char(36)`.
+/// and backend-independent: `information_schema.columns`, `SHOW [FULL] COLUMNS`,
+/// `DESCRIBE` and `SHOW CREATE TABLE` all build on it and so reflect faithfully
+/// on Turso, where the bare pragma would have reported `char` for `char(36)`.
 pub(crate) fn effective_type() -> String {
     format!(
         "(CASE WHEN {OVERLAY_TYPE} IS NOT NULL THEN {OVERLAY_TYPE} ELSE {PRAGMA_EFFECTIVE_TYPE} END)"
@@ -190,6 +191,53 @@ fn is_text_expr(et: &str, ptype: &str) -> String {
          ELSE (upper({et}) LIKE '%CHAR%' OR upper({et}) LIKE '%TEXT%' \
                OR upper({et}) LIKE '%CLOB%' OR upper({et}) LIKE 'ENUM%' \
                OR upper({et}) LIKE 'SET%') END)"
+    )
+}
+
+/// SQL extracting the single non-negative integer inside the first `(...)` of
+/// type-expression `t` (`varchar(255)` → `255`), or `NULL` when the
+/// parentheses are absent or hold anything but one integer (`decimal(10,2)`,
+/// `enum('a','b')`). Used for `CHARACTER_MAXIMUM_LENGTH`.
+fn single_len_arg(t: &str) -> String {
+    let inner = format!("substr({t}, instr({t}, '(') + 1, instr({t}, ')') - instr({t}, '(') - 1)");
+    // A single non-negative integer round-trips through INTEGER<->TEXT
+    // unchanged (`255` -> 255 -> `255`); `10,2`, `'a','b'`, an empty argument,
+    // or one with leading zeros/spaces does not. Expressed without GLOB, which
+    // the pinned sqlparser can't parse (this catalog SQL is also the oracle the
+    // metadata injection tests parse).
+    format!(
+        "(CASE WHEN instr({t}, '(') > 0 AND instr({t}, ')') > instr({t}, '(') \
+         AND ({inner}) = CAST(CAST(({inner}) AS INTEGER) AS TEXT) \
+         THEN CAST(({inner}) AS INTEGER) END)"
+    )
+}
+
+/// SQL for the text inside the first `(...)` of type-expression `t`, or `''`
+/// when there are none. Used to split a `decimal(p,s)` argument list.
+fn paren_inner(t: &str) -> String {
+    format!(
+        "(CASE WHEN instr({t}, '(') > 0 AND instr({t}, ')') > instr({t}, '(') \
+         THEN substr({t}, instr({t}, '(') + 1, instr({t}, ')') - instr({t}, '(') - 1) \
+         ELSE '' END)"
+    )
+}
+
+/// SQLite condition: does the resolved declared type `t` name a fixed-point
+/// `decimal`/`numeric`?
+fn is_decimal(t: &str) -> String {
+    format!(
+        "(lower({t}) LIKE 'decimal%' OR lower({t}) LIKE 'numeric%' \
+         OR lower({t}) LIKE 'dec(%' OR lower({t}) LIKE 'fixed%')"
+    )
+}
+
+/// SQLite condition: does the resolved declared type `t` name a temporal type
+/// that carries a fractional-seconds precision (`time`/`datetime`/`timestamp`,
+/// but not `date`)?
+fn is_temporal_precision(t: &str) -> String {
+    format!(
+        "(lower({t}) LIKE 'time%' OR lower({t}) LIKE 'datetime%' \
+         OR lower({t}) LIKE 'timestamp%')"
     )
 }
 
@@ -298,6 +346,7 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
          p.\"notnull\" AS c_notnull, p.pk AS c_pk, \
          {COLUMN_DEFAULT} AS col_default, \
          {et} AS et, {OVERLAY_TYPE} AS ov, p.type AS ptype, \
+         o.charset AS o_charset, o.collation AS o_collation, \
          CASE WHEN {uni} THEN 1 ELSE 0 END AS is_uni, \
          CASE WHEN {mul} THEN 1 ELSE 0 END AS is_mul, \
          CASE WHEN {auto} THEN 1 ELSE 0 END AS is_auto \
@@ -312,6 +361,48 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
     let data_type = data_type_expr("et", "ptype", "ov");
     let column_type = column_type_expr("et", "ptype", "ov");
     let is_text = is_text_expr("et", "ptype");
+    // CHARACTER_MAXIMUM_LENGTH: the declared `(n)` for char/varchar; the
+    // historical 4294967295 for unbounded text / enum / set (no single-int
+    // argument). `CHARACTER_OCTET_LENGTH` mirrors it.
+    let char_len = format!(
+        "CASE WHEN {is_text} THEN COALESCE({}, 4294967295) END",
+        single_len_arg("et")
+    );
+    // NUMERIC_PRECISION / NUMERIC_SCALE: parsed from a `decimal(p,s)` argument
+    // list (MySQL's DECIMAL defaults are 10,0 when omitted). Only decimals
+    // report these; integers/floats keep NULL (litewire does not preserve
+    // integer display width — design limitation).
+    let paren = paren_inner("et");
+    let precision = format!(
+        "CAST(CASE WHEN {dec} THEN \
+           CASE WHEN {paren} = '' THEN 10 \
+                WHEN instr({paren}, ',') > 0 THEN substr({paren}, 1, instr({paren}, ',') - 1) \
+                ELSE {paren} END \
+         END AS INTEGER)",
+        dec = is_decimal("et"),
+    );
+    let scale = format!(
+        "CAST(CASE WHEN {dec} THEN \
+           CASE WHEN {paren} = '' THEN 0 \
+                WHEN instr({paren}, ',') > 0 THEN substr({paren}, instr({paren}, ',') + 1) \
+                ELSE 0 END \
+         END AS INTEGER)",
+        dec = is_decimal("et"),
+    );
+    // DATETIME_PRECISION: the fractional-seconds `(p)` for time/datetime/
+    // timestamp (0 when omitted); NULL for date and non-temporal types.
+    let dt_precision = format!(
+        "CAST(CASE WHEN {temporal} THEN COALESCE({}, 0) END AS INTEGER)",
+        single_len_arg("et"),
+        temporal = is_temporal_precision("et"),
+    );
+    // Collation / charset: the overlay's when the app declared one, else the
+    // server default for a text column.
+    let charset =
+        format!("CASE WHEN {is_text} THEN COALESCE(NULLIF(o_charset, ''), 'utf8mb4') END");
+    let collation = format!(
+        "CASE WHEN {is_text} THEN COALESCE(NULLIF(o_collation, ''), 'utf8mb4_unicode_ci') END"
+    );
     format!(
         "SELECT 'def' AS TABLE_CATALOG, '{SCHEMA_NAME}' AS TABLE_SCHEMA, \
          tname COLLATE NOCASE AS TABLE_NAME, \
@@ -320,11 +411,12 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
          col_default AS COLUMN_DEFAULT, \
          CASE WHEN c_notnull = 1 OR c_pk > 0 THEN 'NO' ELSE 'YES' END AS IS_NULLABLE, \
          {data_type} AS DATA_TYPE, \
-         CASE WHEN {is_text} THEN 4294967295 END AS CHARACTER_MAXIMUM_LENGTH, \
-         CASE WHEN {is_text} THEN 4294967295 END AS CHARACTER_OCTET_LENGTH, \
-         NULL AS NUMERIC_PRECISION, NULL AS NUMERIC_SCALE, NULL AS DATETIME_PRECISION, \
-         CASE WHEN {is_text} THEN 'utf8mb4' END AS CHARACTER_SET_NAME, \
-         CASE WHEN {is_text} THEN 'utf8mb4_unicode_ci' END AS COLLATION_NAME, \
+         {char_len} AS CHARACTER_MAXIMUM_LENGTH, \
+         {char_len} AS CHARACTER_OCTET_LENGTH, \
+         {precision} AS NUMERIC_PRECISION, {scale} AS NUMERIC_SCALE, \
+         {dt_precision} AS DATETIME_PRECISION, \
+         {charset} AS CHARACTER_SET_NAME, \
+         {collation} AS COLLATION_NAME, \
          {column_type} AS COLUMN_TYPE, \
          CASE WHEN c_pk > 0 THEN 'PRI' WHEN is_uni = 1 THEN 'UNI' WHEN is_mul = 1 THEN 'MUL' \
            ELSE '' END AS COLUMN_KEY, \
@@ -332,6 +424,107 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
          'select,insert,update,references' AS PRIVILEGES, \
          '' AS COLUMN_COMMENT, '' AS GENERATION_EXPRESSION, NULL AS SRS_ID \
          FROM ({inner}) AS c"
+    )
+}
+
+/// SQLite SQL producing MySQL `SHOW CREATE TABLE <table>` output: one row
+/// `(Table, Create Table)` whose second column is valid MySQL DDL rendered
+/// from the resolver — backticked identifiers, faithful column types
+/// (`` `id` char(36) NOT NULL ``), `PRIMARY KEY` / `UNIQUE KEY` / `KEY`
+/// clauses, and `ENGINE=` / `DEFAULT CHARSET=` taken from the
+/// [`crate::overlay::OVERLAY_TABLES`] row when present. No row for an unknown
+/// table (as MySQL errors; the wire layer maps the empty result the same way
+/// the old passthrough did).
+///
+/// This is what makes `mysqldump` against litewire emit loadable MySQL: the
+/// dump replays this DDL, and litewire's own `CREATE TABLE` translator parses
+/// every construct it produces. References the overlay tables, so the serving
+/// path must ensure they exist first (see the MySQL session's overlay
+/// bootstrap).
+pub(crate) fn create_table_sql(table: &str) -> String {
+    // The table name is a literal here, spliced into every `pragma_*` call and
+    // overlay lookup. It cannot be the correlated `sqlite_master.name`: SQLite
+    // has no LATERAL, so a table-valued function nested inside a derived table
+    // (as the column/key list subqueries are) cannot take its argument from the
+    // enclosing query — the whole concatenation would evaluate to NULL. Passing
+    // the name as a literal keeps each subquery self-contained; `pragma_*`
+    // resolves the table case-insensitively, as the outer match does.
+    let lit = sql_str(table);
+    // Resolve each column's effective type (`et`) and overlay type (`ov`) once
+    // in an inner subquery (as [`column_rows`] does), then derive the column
+    // line from the short identifiers. `column_type_expr` now references `et`
+    // several times — to lowercase the keyword while keeping an enum/set member
+    // list's case — so inlining the full `effective_type()` CASE at every use
+    // would repeat it and deepen the SQL enough to worry Turso's parser.
+    let column_type = column_type_expr("et", "ptype", "ov");
+    // Index name as MySQL knows it (mirrors [`index_rows`]): the table prefix
+    // the translator adds is stripped, and an inline-UNIQUE `sqlite_autoindex`
+    // is named after its first column.
+    let index_name = format!(
+        "CASE \
+        WHEN il.origin = 'u' AND il.name LIKE 'sqlite\\_autoindex\\_%' ESCAPE '\\' \
+          THEN (SELECT x.name FROM pragma_index_info(il.name) AS x WHERE x.seqno = 0) \
+        WHEN length(il.name) > length({lit}) + 2 \
+          AND substr(il.name, 1, length({lit}) + 2) = {lit} || '__' COLLATE NOCASE \
+          THEN substr(il.name, length({lit}) + 3) \
+        ELSE il.name END"
+    );
+    // AUTO_INCREMENT: the single-column INTEGER PRIMARY KEY rowid alias (see
+    // [`column_rows`]), resolved once in the inner subquery.
+    let is_auto = format!(
+        "CASE WHEN p.pk = 1 AND upper(p.type) = 'INTEGER' \
+           AND (SELECT count(*) FROM pragma_table_info({lit}) AS q WHERE q.pk > 0) = 1 \
+         THEN 1 ELSE 0 END"
+    );
+    let et = effective_type();
+    let cols = format!(
+        "(SELECT group_concat(line, ',' || char(10)) FROM (\
+           SELECT '  `' || replace(cname, '`', '``') || '` ' || ({column_type}) \
+             || (CASE WHEN c_notnull = 1 OR c_pk > 0 THEN ' NOT NULL' ELSE '' END) \
+             || (CASE WHEN c_default IS NOT NULL THEN ' DEFAULT ' || c_default \
+                      WHEN c_notnull = 0 AND c_pk = 0 THEN ' DEFAULT NULL' \
+                      ELSE '' END) \
+             || (CASE WHEN is_auto = 1 THEN ' AUTO_INCREMENT' ELSE '' END) AS line, cid \
+           FROM (SELECT p.name AS cname, p.\"notnull\" AS c_notnull, p.pk AS c_pk, \
+                   p.dflt_value AS c_default, p.cid AS cid, p.type AS ptype, \
+                   {et} AS et, {OVERLAY_TYPE} AS ov, {is_auto} AS is_auto \
+                 FROM pragma_table_info({lit}) AS p \
+                 LEFT JOIN {cols_tbl} AS o \
+                   ON o.table_name = {lit} COLLATE NOCASE AND o.column_name = p.name COLLATE NOCASE) \
+           ORDER BY cid))",
+        cols_tbl = crate::overlay::OVERLAY_COLUMNS,
+    );
+    let pk = format!(
+        "(SELECT CASE WHEN count(*) = 0 THEN '' \
+               ELSE ',' || char(10) || '  PRIMARY KEY (' \
+                    || group_concat('`' || replace(name2, '`', '``') || '`', ',') || ')' END \
+               FROM (SELECT pp.name AS name2 FROM pragma_table_info({lit}) AS pp \
+                     WHERE pp.pk > 0 ORDER BY pp.pk))"
+    );
+    let keys = format!(
+        "(SELECT COALESCE(group_concat(kline, ''), '') FROM (\
+           SELECT ',' || char(10) || '  ' \
+             || (CASE WHEN il.\"unique\" = 1 THEN 'UNIQUE KEY' ELSE 'KEY' END) \
+             || ' `' || replace({index_name}, '`', '``') || '` (' \
+             || (SELECT group_concat('`' || replace(ii.name, '`', '``') || '`', ',') FROM (\
+                   SELECT iii.name AS name FROM pragma_index_info(il.name) AS iii \
+                   ORDER BY iii.seqno) AS ii) \
+             || ')' AS kline \
+           FROM pragma_index_list({lit}) AS il WHERE il.origin <> 'pk' \
+           ORDER BY il.\"unique\" DESC, il.seq DESC))"
+    );
+    let suffix = format!(
+        "' ENGINE=' || COALESCE((SELECT NULLIF(t.engine, '') FROM {tbls} AS t \
+           WHERE t.table_name = {lit} COLLATE NOCASE), 'InnoDB') \
+         || ' DEFAULT CHARSET=' || COALESCE((SELECT NULLIF(t.charset, '') FROM {tbls} AS t \
+           WHERE t.table_name = {lit} COLLATE NOCASE), 'utf8mb4')",
+        tbls = crate::overlay::OVERLAY_TABLES,
+    );
+    format!(
+        "SELECT name AS \"Table\", \
+         'CREATE TABLE `' || replace(name, '`', '``') || '` (' || char(10) \
+         || {cols} || {pk} || {keys} || char(10) || ')' || {suffix} AS \"Create Table\" \
+         FROM sqlite_master WHERE type = 'table' AND name = {lit} COLLATE NOCASE"
     )
 }
 
