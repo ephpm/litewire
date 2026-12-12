@@ -54,6 +54,28 @@ pub fn create_overlay_tables() -> [String; 2] {
     ]
 }
 
+/// Does `sql` write the type-fidelity overlay — one of the statements
+/// [`maintenance`] emits (a `CREATE TABLE IF NOT EXISTS _litewire_…`, or an
+/// `INSERT`/`DELETE`/`UPDATE` against `_litewire_columns` / `_litewire_tables`)?
+///
+/// The session uses this to run a DDL statement and the overlay writes
+/// generated for it as one atomic unit. It matches only the leading keyword
+/// plus the overlay table-name prefix, so an `information_schema` emulation
+/// `SELECT` — which mentions the overlay only inside a hidden-table `LIKE`
+/// filter — is never mistaken for an overlay write.
+#[must_use]
+pub fn is_overlay_write(sql: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "CREATE TABLE IF NOT EXISTS _LITEWIRE_",
+        "INSERT OR REPLACE INTO _LITEWIRE_",
+        "INSERT OR IGNORE INTO _LITEWIRE_",
+        "DELETE FROM _LITEWIRE_",
+        "UPDATE _LITEWIRE_",
+    ];
+    let up = sql.trim_start().to_ascii_uppercase();
+    PREFIXES.iter().any(|p| up.starts_with(p))
+}
+
 /// Build the overlay maintenance for a parsed MySQL DDL statement, read
 /// **before** [`crate::mysql`] rewrites its column defs (so declared types and
 /// column options are still intact). The returned statements run as part of
@@ -64,7 +86,13 @@ pub fn create_overlay_tables() -> [String; 2] {
 #[must_use]
 pub fn maintenance(stmt: &Statement) -> Vec<String> {
     match stmt {
-        Statement::CreateTable(create) => create_table(&create.name, &create.columns),
+        // A `CREATE TEMPORARY TABLE` is session-scoped and never reflected, so
+        // it writes no overlay (a persistent overlay row would outlive it and
+        // shadow a later real table of the same name).
+        Statement::CreateTable(create) if create.temporary => Vec::new(),
+        Statement::CreateTable(create) => {
+            create_table(&create.name, &create.columns, create.if_not_exists)
+        }
         Statement::AlterTable {
             name, operations, ..
         } => alter_table(name, operations),
@@ -86,12 +114,17 @@ pub fn maintenance(stmt: &Statement) -> Vec<String> {
 
 /// Overlay rows for a `CREATE TABLE`: one per column carrying metadata the
 /// type grammar cannot hold, plus a table row recording the source dialect.
-fn create_table(name: &ObjectName, columns: &[ColumnDef]) -> Vec<String> {
+///
+/// `if_not_exists` writes use `INSERT OR IGNORE` so a re-run `CREATE TABLE IF
+/// NOT EXISTS` against an existing table does not overwrite overlay rows that
+/// later DDL may have refined; a plain `CREATE` (which fails if the table
+/// exists) always writes a fresh row with `INSERT OR REPLACE`.
+fn create_table(name: &ObjectName, columns: &[ColumnDef], if_not_exists: bool) -> Vec<String> {
     let table = last_ident(name);
     let mut inserts = Vec::new();
     for col in columns {
         if let Some(extra) = column_extra(col) {
-            inserts.push(insert_column_sql(&table, &extra));
+            inserts.push(insert_column_sql(&table, &extra, if_not_exists));
         }
     }
     if inserts.is_empty() {
@@ -99,42 +132,116 @@ fn create_table(name: &ObjectName, columns: &[ColumnDef]) -> Vec<String> {
     }
     let mut out = Vec::with_capacity(inserts.len() + 3);
     out.extend(create_overlay_tables());
-    out.push(format!(
-        "INSERT OR REPLACE INTO {OVERLAY_TABLES} (table_name, source_dialect) VALUES ({}, 'mysql')",
-        sql_str(&table)
-    ));
+    out.push(insert_table_sql(&table, if_not_exists));
     out.extend(inserts);
     out
 }
 
-/// Overlay maintenance for `ALTER TABLE`: a new column's metadata, and a table
-/// rename. Column-level cleanup (`DROP COLUMN` / `RENAME COLUMN`) is left for a
-/// later PR — an orphaned per-column row is harmless, since the resolver only
-/// consults the overlay for columns that still exist — and keeping it out of
-/// the translated stream avoids perturbing multi-operation `ALTER` results.
+/// Overlay maintenance for `ALTER TABLE`, keeping per-column rows in step with
+/// the column change so a stale overlay row can never shadow a changed column:
+/// `ADD` inserts, `MODIFY` deletes and re-inserts, `CHANGE` the same under the
+/// new name, `DROP COLUMN` deletes, `RENAME COLUMN` updates the name, and
+/// `RENAME TABLE` moves every row. `ADD`'s `_litewire_tables` row is written
+/// `OR IGNORE` so it never nulls engine/charset/collation/auto_inc/comment a
+/// `CREATE` recorded.
 fn alter_table(name: &ObjectName, operations: &[AlterTableOperation]) -> Vec<String> {
     let table = last_ident(name);
-    let mut out = Vec::new();
+    let mut writes = Vec::new();
+    let mut renames = Vec::new();
     for op in operations {
         match op {
             AlterTableOperation::AddColumn { column_def, .. } => {
                 if let Some(extra) = column_extra(column_def) {
-                    out.extend(create_overlay_tables());
-                    out.push(format!(
-                        "INSERT OR REPLACE INTO {OVERLAY_TABLES} (table_name, source_dialect) \
-                         VALUES ({}, 'mysql')",
-                        sql_str(&table)
-                    ));
-                    out.push(insert_column_sql(&table, &extra));
+                    writes.push(insert_table_sql(&table, true));
+                    writes.push(insert_column_sql(&table, &extra, false));
                 }
             }
+            AlterTableOperation::ModifyColumn {
+                col_name,
+                data_type,
+                options,
+                ..
+            } => {
+                writes.push(delete_column_sql(&table, &col_name.value));
+                if let Some(extra) = column_extra_parts(&col_name.value, data_type, options.iter())
+                {
+                    writes.push(insert_column_sql(&table, &extra, false));
+                }
+            }
+            AlterTableOperation::ChangeColumn {
+                old_name,
+                new_name,
+                data_type,
+                options,
+                ..
+            } => {
+                writes.push(delete_column_sql(&table, &old_name.value));
+                if let Some(extra) = column_extra_parts(&new_name.value, data_type, options.iter())
+                {
+                    writes.push(insert_column_sql(&table, &extra, false));
+                }
+            }
+            AlterTableOperation::DropColumn { column_name, .. } => {
+                writes.push(delete_column_sql(&table, &column_name.value));
+            }
+            AlterTableOperation::RenameColumn {
+                old_column_name,
+                new_column_name,
+            } => {
+                writes.push(rename_column_sql(
+                    &table,
+                    &old_column_name.value,
+                    &new_column_name.value,
+                ));
+            }
             AlterTableOperation::RenameTable { table_name } => {
-                out.extend(rename_table_sql(name, table_name));
+                renames.extend(rename_table_sql(name, table_name));
             }
             _ => {}
         }
     }
+    let mut out = Vec::new();
+    if !writes.is_empty() {
+        out.extend(create_overlay_tables());
+        out.extend(writes);
+    }
+    out.extend(renames);
     out
+}
+
+/// `INSERT` of a table's `_litewire_tables` row (source dialect only). `OR
+/// IGNORE` preserves a richer row an earlier `CREATE` wrote; `OR REPLACE` is
+/// used for a fresh plain `CREATE`.
+fn insert_table_sql(table: &str, or_ignore: bool) -> String {
+    format!(
+        "INSERT OR {} INTO {OVERLAY_TABLES} (table_name, source_dialect) VALUES ({}, 'mysql')",
+        conflict(or_ignore),
+        sql_str(table)
+    )
+}
+
+/// `DELETE` one column's overlay row.
+fn delete_column_sql(table: &str, column: &str) -> String {
+    format!(
+        "DELETE FROM {OVERLAY_COLUMNS} WHERE table_name = {} AND column_name = {}",
+        sql_str(table),
+        sql_str(column)
+    )
+}
+
+/// `UPDATE` one column's overlay row to a new column name.
+fn rename_column_sql(table: &str, old: &str, new: &str) -> String {
+    format!(
+        "UPDATE {OVERLAY_COLUMNS} SET column_name = {} WHERE table_name = {} AND column_name = {}",
+        sql_str(new),
+        sql_str(table),
+        sql_str(old)
+    )
+}
+
+/// `IGNORE` or `REPLACE` for an `INSERT OR ...` conflict clause.
+fn conflict(or_ignore: bool) -> &'static str {
+    if or_ignore { "IGNORE" } else { "REPLACE" }
 }
 
 /// Remove all overlay rows for dropped tables.
@@ -200,13 +307,29 @@ struct ColumnExtra {
 /// `DC2Type`) is a later PR; the enum/set value list — the highest-value
 /// grammar gap — does survive and is captured.
 fn column_extra(col: &ColumnDef) -> Option<ColumnExtra> {
-    let needs_list = matches!(col.data_type, DataType::Enum(..) | DataType::Set(_));
+    column_extra_parts(
+        &col.name.value,
+        &col.data_type,
+        col.options.iter().map(|o| &o.option),
+    )
+}
+
+/// [`column_extra`] over the loose `(name, data_type, options)` an `ALTER
+/// TABLE ... MODIFY` / `CHANGE` carries (its options are bare [`ColumnOption`]s,
+/// not [`sqlparser::ast::ColumnOptionDef`]s). Shared so a changed column stores
+/// exactly what the same column would store on `CREATE`.
+fn column_extra_parts<'a>(
+    name: &str,
+    data_type: &DataType,
+    options: impl Iterator<Item = &'a ColumnOption>,
+) -> Option<ColumnExtra> {
+    let needs_list = matches!(data_type, DataType::Enum(..) | DataType::Set(_));
     let mut charset = None;
     let mut collation = None;
     let mut on_update = None;
     let mut comment = None;
-    for opt in &col.options {
-        match &opt.option {
+    for opt in options {
+        match opt {
             ColumnOption::CharacterSet(name) => charset = Some(last_ident(name)),
             ColumnOption::Collation(name) => collation = Some(last_ident(name)),
             ColumnOption::Comment(c) => comment = Some(c.clone()),
@@ -223,8 +346,8 @@ fn column_extra(col: &ColumnDef) -> Option<ColumnExtra> {
         return None;
     }
     Some(ColumnExtra {
-        column: col.name.value.clone(),
-        declared_type: column_declared_text(&col.data_type),
+        column: name.to_string(),
+        declared_type: column_declared_text(data_type),
         charset,
         collation,
         on_update,
@@ -232,12 +355,13 @@ fn column_extra(col: &ColumnDef) -> Option<ColumnExtra> {
     })
 }
 
-/// `INSERT OR REPLACE` for one column's overlay row.
-fn insert_column_sql(table: &str, extra: &ColumnExtra) -> String {
+/// `INSERT OR {REPLACE|IGNORE}` for one column's overlay row.
+fn insert_column_sql(table: &str, extra: &ColumnExtra, or_ignore: bool) -> String {
     format!(
-        "INSERT OR REPLACE INTO {OVERLAY_COLUMNS} \
+        "INSERT OR {} INTO {OVERLAY_COLUMNS} \
          (table_name, column_name, declared_type, charset, collation, on_update, comment, wire_hint) \
          VALUES ({}, {}, {}, {}, {}, {}, {}, NULL)",
+        conflict(or_ignore),
         sql_str(table),
         sql_str(&extra.column),
         sql_str(&extra.declared_type),
@@ -364,5 +488,117 @@ mod tests {
         let joined = maintenance(&parse("RENAME TABLE a TO b")).join("\n");
         assert!(joined.contains("SET table_name = 'b'"), "{joined}");
         assert!(joined.contains("WHERE table_name = 'a'"), "{joined}");
+    }
+
+    #[test]
+    fn modify_column_deletes_then_reinserts() {
+        // enum -> varchar: the stale enum overlay row must be removed and no
+        // new row written (varchar needs none), so the column stops reflecting
+        // as an enum.
+        let joined = maintenance(&parse("ALTER TABLE t MODIFY s varchar(50)")).join("\n");
+        assert!(
+            joined.contains(
+                "DELETE FROM _litewire_columns WHERE table_name = 't' AND column_name = 's'"
+            ),
+            "{joined}"
+        );
+        assert!(
+            !joined.contains("INSERT OR"),
+            "varchar needs no overlay row: {joined}"
+        );
+
+        // varchar -> enum: delete the old row, insert the new enum list.
+        let joined = maintenance(&parse("ALTER TABLE t MODIFY s enum('x','y')")).join("\n");
+        assert!(joined.contains("DELETE FROM _litewire_columns"), "{joined}");
+        assert!(joined.contains("enum(''x'',''y'')"), "{joined}");
+    }
+
+    #[test]
+    fn change_column_moves_row_to_new_name() {
+        let joined = maintenance(&parse("ALTER TABLE t CHANGE old new enum('a','b')")).join("\n");
+        assert!(
+            joined.contains(
+                "DELETE FROM _litewire_columns WHERE table_name = 't' AND column_name = 'old'"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("'new'"), "new column row missing: {joined}");
+        assert!(joined.contains("enum(''a'',''b'')"), "{joined}");
+    }
+
+    #[test]
+    fn drop_column_deletes_overlay_row() {
+        let joined = maintenance(&parse("ALTER TABLE t DROP COLUMN s")).join("\n");
+        assert!(
+            joined.contains(
+                "DELETE FROM _litewire_columns WHERE table_name = 't' AND column_name = 's'"
+            ),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn rename_column_updates_overlay_row_name() {
+        let joined = maintenance(&parse("ALTER TABLE t RENAME COLUMN a TO b")).join("\n");
+        assert!(
+            joined.contains("UPDATE _litewire_columns SET column_name = 'b' WHERE table_name = 't' AND column_name = 'a'"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn alter_add_column_does_not_overwrite_table_row() {
+        // The _litewire_tables row for an ALTER ADD is OR IGNORE, so it never
+        // nulls engine/charset/... a prior CREATE recorded.
+        let joined = maintenance(&parse("ALTER TABLE t ADD COLUMN s enum('a','b')")).join("\n");
+        assert!(
+            joined.contains("INSERT OR IGNORE INTO _litewire_tables"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn create_if_not_exists_uses_insert_or_ignore() {
+        let joined = maintenance(&parse(
+            "CREATE TABLE IF NOT EXISTS t (id int, s enum('a','b'))",
+        ))
+        .join("\n");
+        assert!(
+            joined.contains("INSERT OR IGNORE INTO _litewire_tables"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("INSERT OR IGNORE INTO _litewire_columns"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn temporary_table_writes_no_overlay() {
+        let ops = maintenance(&parse("CREATE TEMPORARY TABLE t (id int, s enum('a','b'))"));
+        assert!(
+            ops.is_empty(),
+            "temp table should write no overlay: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn is_overlay_write_matches_only_overlay_statements() {
+        assert!(is_overlay_write(
+            "INSERT OR REPLACE INTO _litewire_columns (table_name) VALUES ('t')"
+        ));
+        assert!(is_overlay_write(
+            "DELETE FROM _litewire_columns WHERE x = 1"
+        ));
+        assert!(is_overlay_write(
+            "CREATE TABLE IF NOT EXISTS _litewire_tables (x TEXT)"
+        ));
+        assert!(is_overlay_write("UPDATE _litewire_columns SET x = 1"));
+        // A user statement and an information_schema emulation SELECT (which
+        // only mentions the overlay inside a hidden-table filter) are not.
+        assert!(!is_overlay_write("INSERT INTO posts (id) VALUES (1)"));
+        assert!(!is_overlay_write(
+            "SELECT name FROM sqlite_master WHERE name NOT LIKE '_litewire_%'"
+        ));
     }
 }

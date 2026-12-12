@@ -91,6 +91,167 @@ fn unsupported(msg: impl Into<String>) -> TranslateError {
     TranslateError::Unsupported(msg.into())
 }
 
+/// The five affinity-anchor words type fidelity may prepend to a declared type
+/// in the stored schema (`TEXT datetime`, `REAL decimal(10,2)`, `BLOB
+/// binary(16)`, `INTEGER boolean`). Kept in step with [`crate::types`].
+const ANCHOR_WORDS: [&str; 5] = ["INTEGER", "NUMERIC", "REAL", "TEXT", "BLOB"];
+
+/// Column-definition keywords that may follow a type in a stored SQLite
+/// `CREATE TABLE`. A *bare* affinity word (a collapsed column's stored type) is
+/// always followed by one of these — or a `,` / `)` — whereas an *anchored*
+/// type is followed by the declared type word. That is how
+/// [`pretokenize_anchor_types`] tells `c TEXT NOT NULL` (bare `TEXT`) from
+/// `c TEXT datetime` (anchored), without having to enumerate every type name.
+const COLUMN_DEF_KEYWORDS: [&str; 15] = [
+    "CONSTRAINT",
+    "PRIMARY",
+    "NOT",
+    "NULL",
+    "UNIQUE",
+    "CHECK",
+    "DEFAULT",
+    "COLLATE",
+    "REFERENCES",
+    "GENERATED",
+    "AS",
+    "AUTOINCREMENT",
+    "DEFERRABLE",
+    "ON",
+    "HIDDEN",
+];
+
+fn is_ident_part(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Rewrite a stored `CREATE TABLE` so sqlparser 0.57 can parse the two-word
+/// anchored types type fidelity stores. sqlparser rejects `c TEXT datetime`
+/// (it expects a `,` or `)` after the `TEXT` type and finds `datetime`), which
+/// would break every table-rebuilding `ALTER` (`MODIFY`/`CHANGE`/`ALTER
+/// COLUMN`/`ADD ... AFTER`) on a table with a datetime/decimal/binary/json
+/// column. Each `<ANCHOR> <declared>` is replaced by a single synthetic
+/// identifier token (parsed as a `DataType::Custom`); the returned
+/// `(placeholder, original)` map lets [`restore_anchor_types`] swap the exact
+/// stored text back after the rebuilt table is re-emitted, so the on-disk type
+/// — and therefore its SQLite affinity — is byte-for-byte unchanged.
+pub(crate) fn pretokenize_anchor_types(sql: &str) -> (String, Vec<(String, String)>) {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(sql.len());
+    let mut map: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    // Whether the previously emitted byte was an identifier part, so a word is
+    // only read at its true start (not mid-identifier).
+    let mut prev_ident = false;
+    while i < bytes.len() {
+        if let Some(end) = crate::quoted_span_end(bytes, i) {
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+            prev_ident = false;
+            continue;
+        }
+        let b = bytes[i];
+        if is_ident_part(b) && !prev_ident {
+            let start = i;
+            let mut j = i;
+            while j < bytes.len() && is_ident_part(bytes[j]) {
+                j += 1;
+            }
+            let word = &sql[start..j];
+            if ANCHOR_WORDS.iter().any(|a| a.eq_ignore_ascii_case(word))
+                && let Some(end) = anchored_type_end(bytes, j)
+            {
+                let placeholder = format!("__litewire_anchor_{}_", map.len());
+                out.extend_from_slice(placeholder.as_bytes());
+                map.push((placeholder, sql[start..end].to_string()));
+                i = end;
+                prev_ident = false;
+                continue;
+            }
+            out.extend_from_slice(word.as_bytes());
+            i = j;
+            prev_ident = true;
+            continue;
+        }
+        out.push(b);
+        prev_ident = is_ident_part(b);
+        i += 1;
+    }
+    (crate::bytes_to_string(out), map)
+}
+
+/// Given `after_anchor` just past an anchor word, the index at the end of the
+/// anchored declared type (`TEXT ⟨datetime⟩`, `REAL ⟨decimal(10,2)⟩`), or
+/// `None` when the anchor word is a bare collapsed type (followed by a column
+/// option keyword or a delimiter).
+fn anchored_type_end(bytes: &[u8], after_anchor: usize) -> Option<usize> {
+    let mut k = after_anchor;
+    // A space must separate the anchor word from the declared type.
+    if bytes.get(k).copied()?.is_ascii_whitespace() {
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+    } else {
+        return None;
+    }
+    // The declared type starts with an identifier character.
+    if !(matches!(bytes.get(k), Some(c) if c.is_ascii_alphabetic() || *c == b'_')) {
+        return None;
+    }
+    let dstart = k;
+    while k < bytes.len() && is_ident_part(bytes[k]) {
+        k += 1;
+    }
+    let dword = &bytes[dstart..k];
+    if COLUMN_DEF_KEYWORDS
+        .iter()
+        .any(|kw| dword.eq_ignore_ascii_case(kw.as_bytes()))
+    {
+        return None;
+    }
+    // Optional balanced parenthesis group: `decimal(10,2)`, `binary(16)`,
+    // `varbinary(max)`.
+    if bytes.get(k) == Some(&b'(') {
+        k = balanced_paren_end(bytes, k)?;
+    }
+    Some(k)
+}
+
+/// Index just past the `)` that closes the `(` at `open`, quote-aware; `None`
+/// if unbalanced.
+fn balanced_paren_end(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < bytes.len() {
+        if let Some(end) = crate::quoted_span_end(bytes, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Swap each `pretokenize_anchor_types` placeholder back to the stored anchored
+/// type text. Placeholders carry a trailing `_` so no placeholder is a prefix
+/// of another, making the replacement order-independent.
+fn restore_anchor_types(sql: String, map: &[(String, String)]) -> String {
+    let mut out = sql;
+    for (placeholder, original) in map {
+        out = out.replace(placeholder.as_str(), original);
+    }
+    out
+}
+
 /// Is `opt` a key option a MySQL column redefinition does not touch
 /// (MySQL keeps indexes and keys separate from the column definition)?
 fn is_key_option(opt: &ColumnOption) -> bool {
@@ -147,7 +308,12 @@ impl ColumnRebuild {
         dependents: &[String],
     ) -> Result<Vec<String>, TranslateError> {
         let dialect = SQLiteDialect {};
-        let mut stmts = Parser::parse_sql(&dialect, table_sql).map_err(|e| {
+        // The stored `CREATE TABLE` may carry type-fidelity anchored types
+        // (`created TEXT datetime`, `amount REAL decimal(10,2)`), which
+        // sqlparser 0.57 cannot parse. Pre-tokenise them to single identifiers
+        // for the parse, and restore the exact stored text after re-emission.
+        let (parse_sql, anchor_map) = pretokenize_anchor_types(table_sql);
+        let mut stmts = Parser::parse_sql(&dialect, &parse_sql).map_err(|e| {
             unsupported(format!(
                 "cannot parse the definition of {}: {e}",
                 self.table
@@ -276,7 +442,7 @@ impl ColumnRebuild {
         create.if_not_exists = false;
 
         let mut out = Vec::with_capacity(4 + dependents.len());
-        out.push(create.to_string());
+        out.push(restore_anchor_types(create.to_string(), &anchor_map));
         out.push(format!(
             "INSERT INTO {} ({}) SELECT {} FROM {}",
             quote(&temp),
@@ -491,6 +657,77 @@ mod tests {
         assert_eq!(
             out[1],
             "INSERT INTO \"__litewire_rebuild_apps\" (\"b\", \"id\", \"a\", \"z\") SELECT \"b\", \"id\", \"a\", \"z\" FROM \"apps\""
+        );
+    }
+
+    /// Regression (review #1): a stored `CREATE TABLE` carrying type-fidelity
+    /// anchored types (`TEXT datetime`, `REAL decimal(10,2)`, `BLOB
+    /// binary(16)`) must re-parse in the rebuild path, and every untouched
+    /// column's stored text — hence its SQLite affinity — must come back
+    /// byte-for-byte after the rebuild.
+    #[test]
+    fn rebuild_reparses_and_round_trips_anchored_types() {
+        let stored = "CREATE TABLE t (id INTEGER PRIMARY KEY, created TEXT datetime, \
+                      amount REAL decimal(10,2), raw BLOB binary(16))";
+        // SET DEFAULT on an anchored column (no type change): the reparse must
+        // succeed and the anchored types must survive on every column.
+        let plan = ColumnRebuild {
+            table: "t".into(),
+            changes: vec![ColumnChange::Default {
+                column: "amount".into(),
+                value: Some(Expr::value(sqlparser::ast::Value::Number(
+                    "0".into(),
+                    false,
+                ))),
+            }],
+        };
+        let out = plan.statements(stored, &[]).unwrap();
+        assert!(out[0].contains("created TEXT datetime"), "{}", out[0]);
+        assert!(out[0].contains("raw BLOB binary(16)"), "{}", out[0]);
+        assert!(
+            out[0].contains("amount REAL decimal(10,2) DEFAULT 0"),
+            "{}",
+            out[0]
+        );
+        // Bare collapsed types (anchor word followed by a column option) are
+        // not mistaken for anchored types.
+        assert!(out[0].contains("id INTEGER PRIMARY KEY"), "{}", out[0]);
+    }
+
+    /// Redefining an anchored column to another anchored type (MySQL `MODIFY
+    /// created datetime NOT NULL`, whose translated def is a `raw_type`
+    /// carrying the stored two-word text) keeps the stored anchored text.
+    #[test]
+    fn rebuild_redefine_keeps_new_anchored_type() {
+        let anchored_def = |name: &str, stored: &str, not_null: bool| ColumnDef {
+            name: Ident::new(name),
+            data_type: crate::types::raw_type(stored),
+            options: if not_null {
+                vec![ColumnOptionDef {
+                    name: None,
+                    option: ColumnOption::NotNull,
+                }]
+            } else {
+                vec![]
+            },
+        };
+        let plan = ColumnRebuild {
+            table: "t".into(),
+            changes: vec![ColumnChange::Redefine {
+                old: "created".into(),
+                def: anchored_def("created", "TEXT datetime", true),
+            }],
+        };
+        let out = plan
+            .statements(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, created TEXT datetime)",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            out[0].contains("created TEXT datetime NOT NULL"),
+            "{}",
+            out[0]
         );
     }
 

@@ -130,9 +130,28 @@ const ANCHOR_WORDS: [&str; 5] = ["INTEGER", "NUMERIC", "REAL", "TEXT", "BLOB"];
 #[must_use]
 pub fn anchored(declared: &str, today: Affinity) -> String {
     if Affinity::of(declared) == today {
-        declared.to_string()
+        return declared.to_string();
+    }
+    // Prepending the anchor word usually forces `today`, but not always: the
+    // affinity scan is order-sensitive and substring-based, so a declared type
+    // containing an earlier-priority token defeats the anchor (e.g. PG
+    // `interval` → `TEXT interval`, where the `INT` in `interval` wins and
+    // `Affinity::of` returns Integer, not Text). The invariant — storage
+    // affinity is unchanged — outranks preserving the declared text, so when
+    // the anchored form would drift, store the bare anchor word alone (which
+    // always resolves to `today`) and drop the declared text; reflection then
+    // falls back to today's representative type for that affinity.
+    let candidate = format!("{} {declared}", today.anchor_word());
+    if Affinity::of(&candidate) == today {
+        candidate
     } else {
-        format!("{} {declared}", today.anchor_word())
+        tracing::warn!(
+            declared,
+            anchor = today.anchor_word(),
+            "anchored type would change storage affinity; storing the bare \
+             anchor word and dropping the declared type to preserve affinity"
+        );
+        today.anchor_word().to_string()
     }
 }
 
@@ -363,9 +382,18 @@ pub fn parse_declared(text: &str) -> CanonicalType {
     let unsigned = lower.contains("unsigned");
     let args = parse_numeric_args(&lower);
     let n = args.first().copied();
-    // Base name: everything before the first `(`, then the first word of that.
-    let head = lower.split('(').next().unwrap_or(&lower);
-    let base = head.split_whitespace().next().unwrap_or("");
+    // Base name: the text before the first `(`. Multi-word SQL type heads must
+    // match in full before falling back to the first word — PostgreSQL's
+    // `character varying(255)` is a `varchar`, not a `character`, and `char
+    // varying` / `double precision` are likewise two-word names whose first
+    // word alone (`char` → Char, `double` → the `double` arm) is wrong.
+    let head = lower.split('(').next().unwrap_or(&lower).trim();
+    let head_words = head.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = match head_words.as_str() {
+        "character varying" | "char varying" => "varchar",
+        "double precision" => "double",
+        _ => head.split_whitespace().next().unwrap_or(""),
+    };
 
     match base {
         "tinyint" if n == Some(1) => CanonicalType::Bool,
@@ -546,6 +574,13 @@ pub fn resolve(overlay_declared: Option<&str>, pragma_type: &str) -> ResolvedCol
             declared: strip_anchor(p).to_string(),
             canonical: parse_declared(p),
         };
+    }
+    // An empty stored type has Blob affinity under SQLite's rule, but the
+    // MySQL catalog's fallback (`catalog::FALLBACK_TYPE`) reports it as
+    // `longtext` (so a client applies no length cap); agree with it here
+    // rather than returning `longblob`.
+    if p.is_empty() {
+        return affinity_fallback(Affinity::Text);
     }
     affinity_fallback(Affinity::of(pragma_type))
 }
@@ -815,7 +850,38 @@ mod tests {
         assert_eq!(resolve(None, "TEXT").declared, "longtext");
         assert_eq!(resolve(None, "BLOB").declared, "longblob");
         assert_eq!(resolve(None, "REAL").declared, "double");
-        assert_eq!(resolve(None, "").declared, "longblob");
+        // An empty type agrees with the MySQL catalog fallback: longtext.
+        assert_eq!(resolve(None, "").declared, "longtext");
+    }
+
+    #[test]
+    fn anchored_preserves_affinity_even_when_the_anchor_would_drift() {
+        // PG `interval` collapses to Text, but `TEXT interval` scans to Integer
+        // (the `INT` substring wins). The invariant — affinity unchanged —
+        // takes priority, so the bare anchor word is stored instead.
+        let stored = anchored("interval", Affinity::Text);
+        assert_eq!(stored, "TEXT");
+        assert_eq!(Affinity::of(&stored), Affinity::Text);
+        // A type whose anchored form keeps the affinity is still preserved.
+        assert_eq!(anchored("datetime", Affinity::Text), "TEXT datetime");
+    }
+
+    #[test]
+    fn parse_declared_handles_multi_word_pg_type_heads() {
+        assert_eq!(
+            parse_declared("character varying(255)"),
+            CanonicalType::Varchar { len: Some(255) }
+        );
+        assert_eq!(
+            parse_declared("char varying(100)"),
+            CanonicalType::Varchar { len: Some(100) }
+        );
+        assert_eq!(parse_declared("double precision"), CanonicalType::Float64);
+        // Single-word `character` is still a fixed-length char.
+        assert_eq!(
+            parse_declared("character(10)"),
+            CanonicalType::Char { len: Some(10) }
+        );
     }
 
     #[test]
@@ -834,6 +900,79 @@ mod tests {
         assert!(cache.get(6, "posts").is_none(), "miss after version bump");
         // And the old version's entry is gone even if we ask for v5 again.
         assert!(cache.get(5, "posts").is_none(), "stale entry cleared");
+    }
+
+    /// Drift guard (review #3): for every declared type the faithful
+    /// translators (`faithful_mysql` / `faithful_pg` / `faithful_tds`) emit,
+    /// the stored (anchored) form must (a) keep the collapsed affinity, (b)
+    /// strip back to the exact declared text, and (c) parse in the ALTER
+    /// rebuild path (via the anchored-type pre-tokenise — also a guard for
+    /// review #1). The table is the union of those translators' preserved
+    /// outputs with the affinity each one collapses to.
+    #[test]
+    fn faithful_types_anchor_without_drift() {
+        use sqlparser::dialect::SQLiteDialect;
+        use sqlparser::parser::Parser;
+
+        // (declared text emitted by a faithful translator, collapsed affinity)
+        let cases: &[(&str, Affinity)] = &[
+            // MySQL (faithful_mysql)
+            ("char", Affinity::Text),
+            ("char(36)", Affinity::Text),
+            ("varchar(255)", Affinity::Text),
+            ("binary", Affinity::Blob),
+            ("binary(16)", Affinity::Blob),
+            ("varbinary", Affinity::Blob),
+            ("varbinary(32)", Affinity::Blob),
+            ("decimal(10,2)", Affinity::Real),
+            ("datetime", Affinity::Text),
+            ("datetime(6)", Affinity::Text),
+            ("timestamp", Affinity::Text),
+            ("timestamp(6)", Affinity::Text),
+            ("time", Affinity::Text),
+            ("time(6)", Affinity::Text),
+            ("date", Affinity::Text),
+            ("json", Affinity::Text),
+            // PostgreSQL (faithful_pg)
+            ("character", Affinity::Text),
+            ("character(10)", Affinity::Text),
+            ("character varying(255)", Affinity::Text),
+            ("uuid", Affinity::Text),
+            ("numeric(10,2)", Affinity::Real),
+            ("bytea", Affinity::Blob),
+            ("boolean", Affinity::Integer),
+            ("jsonb", Affinity::Text),
+            // T-SQL (faithful_tds)
+            ("nvarchar(100)", Affinity::Text),
+            ("varbinary(max)", Affinity::Blob),
+            ("bit", Affinity::Integer),
+            ("uniqueidentifier", Affinity::Text),
+            ("money", Affinity::Real),
+            ("image", Affinity::Blob),
+        ];
+
+        for (declared, aff) in cases {
+            let stored = anchored(declared, *aff);
+            // (a) storage affinity is unchanged.
+            assert_eq!(
+                Affinity::of(&stored),
+                *aff,
+                "affinity drift: {declared} -> {stored}"
+            );
+            // (b) stripping the anchor recovers the exact declared text.
+            assert_eq!(
+                strip_anchor(&stored),
+                *declared,
+                "strip did not round-trip: {declared} -> {stored}"
+            );
+            // (c) the stored form parses in the rebuild path (pre-tokenised).
+            let (pre, _) =
+                crate::alter::pretokenize_anchor_types(&format!("CREATE TABLE t (c {stored})"));
+            assert!(
+                Parser::parse_sql(&SQLiteDialect {}, &pre).is_ok(),
+                "rebuild re-parse failed: {declared} -> stored {stored} -> pretokenised {pre}"
+            );
+        }
     }
 
     #[test]

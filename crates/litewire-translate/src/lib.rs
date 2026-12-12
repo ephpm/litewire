@@ -421,7 +421,7 @@ fn trailing_token_is_any(out: &[u8], kws: &[&[u8]]) -> bool {
 /// does not end at the escaped quote) and doubled quotes (`'it''s'`, which
 /// simply reads as two adjacent spans). Backtick identifiers have no
 /// backslash escapes.
-fn quoted_span_end(bytes: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn quoted_span_end(bytes: &[u8], i: usize) -> Option<usize> {
     let q = *bytes.get(i)?;
     if !matches!(q, b'\'' | b'"' | b'`') {
         return None;
@@ -447,7 +447,7 @@ fn quoted_span_end(bytes: &[u8], i: usize) -> Option<usize> {
 /// These pre-passes used to push each byte as a `char`, which re-encoded
 /// every byte of a multi-byte character separately: `'café'` in a DDL
 /// default or comment came out as `'cafÃ©'`.
-fn bytes_to_string(out: Vec<u8>) -> String {
+pub(crate) fn bytes_to_string(out: Vec<u8>) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 

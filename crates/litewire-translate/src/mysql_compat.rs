@@ -987,6 +987,12 @@ mod tests {
                 "RebuildTable(ColumnRebuild { table: \"apps\", changes: [Move { column: \"a\", after: Some(\"smtp_password\") }, Move { column: \"b\", after: None }] })",
                 "ALTER TABLE apps DROP c",
                 "ALTER TABLE apps DROP COLUMN d",
+                // Overlay lifecycle (review #2): dropped columns have their
+                // overlay rows deleted, guarded by the overlay-table creation.
+                "CREATE TABLE IF NOT EXISTS _litewire_columns (table_name TEXT NOT NULL COLLATE NOCASE, column_name TEXT NOT NULL COLLATE NOCASE, declared_type TEXT NOT NULL, charset TEXT, collation TEXT, on_update TEXT, comment TEXT, wire_hint TEXT, PRIMARY KEY (table_name, column_name))",
+                "CREATE TABLE IF NOT EXISTS _litewire_tables (table_name TEXT PRIMARY KEY COLLATE NOCASE, source_dialect TEXT, engine TEXT, charset TEXT, collation TEXT, auto_inc INTEGER, comment TEXT)",
+                "DELETE FROM _litewire_columns WHERE table_name = 'apps' AND column_name = 'c'",
+                "DELETE FROM _litewire_columns WHERE table_name = 'apps' AND column_name = 'd'",
             ]
         );
     }
