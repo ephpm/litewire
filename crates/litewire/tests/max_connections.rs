@@ -48,6 +48,7 @@ async fn start_postgres(port: u16, max_connections: usize) -> tokio::task::JoinH
         listen: addr,
         max_connections,
         log_failed_sql: false,
+        semantic_type_inference: false,
     };
     let frontend =
         litewire::litewire_postgres::PostgresFrontend::new(config, std::sync::Arc::new(backend));

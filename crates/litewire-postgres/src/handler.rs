@@ -25,7 +25,7 @@ use litewire_session::{Session, SessionError};
 use litewire_translate::{self, Dialect, StatementKind, TranslateCache, TranslateResult, classify};
 
 use crate::error_map;
-use crate::types::sqlite_to_pg_type;
+use crate::types::{InferMode, pg_type_for_decltype};
 
 /// Handler for a single PostgreSQL client connection.
 ///
@@ -50,6 +50,8 @@ pub struct PostgresHandler {
     /// Log the inbound statement with the parser error on a translation
     /// failure. Off by default (see [`crate::PostgresFrontendConfig`]).
     log_failed_sql: bool,
+    /// Conservative vs. semantic wire type inference (see [`crate::types`]).
+    infer_mode: InferMode,
 }
 
 impl PostgresHandler {
@@ -63,6 +65,7 @@ impl PostgresHandler {
         backend: SharedBackend,
         translate_cache: Arc<TranslateCache>,
         log_failed_sql: bool,
+        infer_mode: InferMode,
     ) -> Result<Self, BackendError> {
         let conn = backend.connect().await?;
         let session = Session::with_cache(conn, Dialect::PostgreSQL, translate_cache.clone());
@@ -71,7 +74,15 @@ impl PostgresHandler {
             query_parser: Arc::new(NoopQueryParser::new()),
             translate_cache,
             log_failed_sql,
+            infer_mode,
         })
+    }
+
+    /// The faithful PostgreSQL type OID for a result column: the canonical
+    /// declared type when the backend reports one, else `fallback` (used for
+    /// expression columns, which carry no declared type).
+    fn field_type(&self, decltype: Option<&str>, fallback: impl FnOnce() -> Type) -> Type {
+        pg_type_for_decltype(decltype, self.infer_mode).map_or_else(fallback, |c| c.pg_type)
     }
 
     /// Translate SQL from PostgreSQL dialect to SQLite and classify it.
@@ -143,16 +154,14 @@ impl PostgresHandler {
             .iter()
             .enumerate()
             .map(|(idx, col)| {
-                let pg_type = if col.decltype.is_some() {
-                    sqlite_to_pg_type(col.decltype.as_deref())
-                } else {
-                    // Infer from the first row's actual value.
+                let pg_type = self.field_type(col.decltype.as_deref(), || {
+                    // Expression column: infer from the first row's value.
                     rs.rows
                         .first()
                         .and_then(|row| row.get(idx))
                         .map(value_to_pg_type)
                         .unwrap_or(Type::TEXT)
-                };
+                });
                 FieldInfo::new(
                     col.name.clone(),
                     None,
@@ -294,7 +303,7 @@ impl PostgresHandler {
                         col.name.clone(),
                         None,
                         None,
-                        sqlite_to_pg_type(col.decltype.as_deref()),
+                        self.field_type(col.decltype.as_deref(), || Type::TEXT),
                         format.format_for(idx),
                     )
                 })
@@ -316,15 +325,13 @@ impl PostgresHandler {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let pg_type = if col.decltype.is_some() {
-                        sqlite_to_pg_type(col.decltype.as_deref())
-                    } else {
+                    let pg_type = self.field_type(col.decltype.as_deref(), || {
                         rs.rows
                             .first()
                             .and_then(|row| row.get(idx))
                             .map(value_to_pg_type)
                             .unwrap_or(Type::TEXT)
-                    };
+                    });
                     FieldInfo::new(
                         col.name.clone(),
                         None,
@@ -357,14 +364,29 @@ fn encode_value(encoder: &mut DataRowEncoder, val: &Value, field: &FieldInfo) ->
     match val {
         Value::Null => encoder.encode_field(&None::<i8>),
         Value::Integer(i) => {
-            // Encode based on the declared PG type.
-            if *field.datatype() == Type::BOOL {
+            // Encode at the width the declared OID advertises, so the binary
+            // result-format bytes match the RowDescription type (an INT2/INT4
+            // column must not emit 8 bytes). `as` truncation is safe: the value
+            // originated from a column whose declared width the OID reflects.
+            let t = field.datatype();
+            if *t == Type::BOOL {
                 encoder.encode_field(&(*i != 0))
+            } else if *t == Type::INT2 {
+                encoder.encode_field(&(*i as i16))
+            } else if *t == Type::INT4 {
+                encoder.encode_field(&(*i as i32))
             } else {
                 encoder.encode_field(i)
             }
         }
-        Value::Float(f) => encoder.encode_field(f),
+        Value::Float(f) => {
+            // A FLOAT4 column must emit 4 bytes in binary format.
+            if *field.datatype() == Type::FLOAT4 {
+                encoder.encode_field(&(*f as f32))
+            } else {
+                encoder.encode_field(f)
+            }
+        }
         Value::Text(s) => encoder.encode_field(&s.as_str()),
         Value::Blob(b) => encoder.encode_field(&b.as_slice()),
     }

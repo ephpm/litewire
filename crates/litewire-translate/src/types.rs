@@ -395,6 +395,15 @@ pub fn parse_declared(text: &str) -> CanonicalType {
         _ => head.split_whitespace().next().unwrap_or(""),
     };
 
+    // SQL-standard two-word spellings carry the type in the second word:
+    // `character varying(n)` / `char varying(n)` are varchar, not char. The
+    // single-word `match` below sees only the leading `character`/`char` and
+    // would misclassify them as `char(n)`; catch them first. (This is the
+    // form `faithful_pg` stores a PostgreSQL varchar as.)
+    if head.split_whitespace().any(|w| w == "varying") {
+        return CanonicalType::Varchar { len: n };
+    }
+
     match base {
         "tinyint" if n == Some(1) => CanonicalType::Bool,
         "bool" | "boolean" => CanonicalType::Bool,
@@ -431,7 +440,7 @@ pub fn parse_declared(text: &str) -> CanonicalType {
         "float" | "real" => CanonicalType::Float32,
         "double" => CanonicalType::Float64,
         "char" | "character" | "nchar" | "bpchar" => CanonicalType::Char { len: n },
-        "varchar" | "varchar2" | "nvarchar" | "varying" => CanonicalType::Varchar { len: n },
+        "varchar" | "varchar2" | "nvarchar" => CanonicalType::Varchar { len: n },
         "tinytext" => CanonicalType::Text {
             size: BlobTextSize::Tiny,
         },
@@ -767,6 +776,16 @@ mod tests {
         assert_eq!(
             parse_declared("varchar(255)"),
             CanonicalType::Varchar { len: Some(255) }
+        );
+        // SQL-standard two-word spelling (the form `faithful_pg` stores a
+        // PostgreSQL varchar as) must resolve to varchar, not char.
+        assert_eq!(
+            parse_declared("character varying(255)"),
+            CanonicalType::Varchar { len: Some(255) }
+        );
+        assert_eq!(
+            parse_declared("character varying"),
+            CanonicalType::Varchar { len: None }
         );
         assert_eq!(
             parse_declared("decimal(10,2)"),

@@ -295,6 +295,7 @@ impl PgWire {
             listen: addr,
             max_connections: 0,
             log_failed_sql: false,
+            semantic_type_inference: false,
         };
         let frontend =
             litewire::litewire_postgres::PostgresFrontend::new(config, Arc::new(backend));
