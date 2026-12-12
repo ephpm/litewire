@@ -81,6 +81,10 @@ pub enum MetadataQuery {
     SysTables,
     /// `SELECT ... FROM sys.columns` (T-SQL) for a table.
     SysColumns { table: String },
+    /// `sp_columns` / `sp_columns_100` / `sp_columns_170 '<table>'` (T-SQL):
+    /// the ODBC `SQLColumns` result set, with the type name / length / scale
+    /// rendered from the resolver (see [`crate::tds_catalog`]).
+    SpColumns { table: String },
 }
 
 /// One `@@variable` read in a [`MetadataQuery::SystemVariables`] query.
@@ -286,6 +290,7 @@ impl MetadataQuery {
                     rows = catalog::column_rows(Tables::One(table)),
                 )
             }
+            Self::SpColumns { table } => crate::tds_catalog::sp_columns_sql(table),
         }
     }
 }
@@ -333,7 +338,7 @@ fn system_variable_value(name: &str) -> &'static str {
 /// unfiltered result set.
 pub fn detect_metadata_query(
     sql: &str,
-    _dialect: Dialect,
+    dialect: Dialect,
 ) -> Result<Option<MetadataQuery>, TranslateError> {
     let trimmed = sql.trim();
     let upper = trimmed.to_ascii_uppercase();
@@ -362,31 +367,48 @@ pub fn detect_metadata_query(
         }));
     }
 
-    // T-SQL sys.tables / sys.columns.
-    if upper.contains("SYS.TABLES") || upper.contains("SYSOBJECTS") {
+    // T-SQL `sys.tables` / `sys.columns`. For the TDS dialect these go through
+    // the `sys.*` catalog substitution (see [`crate::tds_catalog`]), which
+    // preserves the client's own projection and JOINs — drizzle-kit selects
+    // `sys.columns JOIN sys.types`, which this whole-query form cannot answer.
+    // Only the legacy flat `sysobjects` / `syscolumns` system tables, and
+    // non-TDS callers, stay on the whole-query emulation here.
+    if upper.contains("SYSOBJECTS") || (dialect != Dialect::TDS && upper.contains("SYS.TABLES")) {
         return Ok(Some(MetadataQuery::SysTables));
     }
-    if upper.contains("SYS.COLUMNS") || upper.contains("SYSCOLUMNS") {
+    if upper.contains("SYSCOLUMNS") || (dialect != Dialect::TDS && upper.contains("SYS.COLUMNS")) {
         let table_filter = extract_where_value_original(trimmed, "TABLE_NAME");
         return Ok(Some(MetadataQuery::SysColumns {
             table: table_filter.unwrap_or_default(),
         }));
     }
 
-    // T-SQL stored procedure metadata: sp_tables, sp_columns.
+    // T-SQL stored procedure metadata: sp_tables, sp_columns (and the
+    // version-suffixed sp_columns_100 / sp_columns_170 that mssql-jdbc and
+    // Hibernate call because the server reports 15.0).
     if upper.starts_with("EXEC SP_TABLES") || upper.starts_with("SP_TABLES") {
         return Ok(Some(MetadataQuery::SysTables));
     }
     if upper.starts_with("EXEC SP_COLUMNS") || upper.starts_with("SP_COLUMNS") {
-        // Try to extract the table name argument.
-        let table = trimmed
+        // Try to extract the first positional table-name argument.
+        let after_proc = upper
+            .strip_prefix("EXEC ")
+            .map_or(trimmed, |_| trimmed.get(5..).unwrap_or(trimmed));
+        let table = after_proc
             .split_ascii_whitespace()
             .nth(1)
             .map(|s| {
-                sanitize_identifier(s.trim_matches('\'').trim_matches('"').trim_end_matches(';'))
+                // Unwrap an optional `N` unicode-literal prefix only when it
+                // precedes a quote (so a bare name like `notes` is untouched).
+                let s = s.trim_end_matches(';');
+                let s = s
+                    .strip_prefix(['N', 'n'])
+                    .filter(|r| r.starts_with('\''))
+                    .unwrap_or(s);
+                sanitize_identifier(s.trim_matches('\'').trim_matches('"'))
             })
             .unwrap_or_default();
-        return Ok(Some(MetadataQuery::SysColumns { table }));
+        return Ok(Some(MetadataQuery::SpColumns { table }));
     }
 
     Ok(None)
@@ -1878,24 +1900,45 @@ mod tests {
 
     #[test]
     fn detect_sys_tables_and_columns() {
+        // For the TDS dialect, `sys.tables` / `sys.columns` SELECTs are NOT
+        // intercepted here: they go through the `sys.*` catalog substitution
+        // (crate::tds_catalog) so the client's own projection and JOINs apply.
         let q = detect_metadata_query("SELECT * FROM sys.tables", Dialect::TDS).unwrap();
-        assert!(matches!(q, Some(MetadataQuery::SysTables)), "got: {q:?}");
+        assert!(
+            q.is_none(),
+            "sys.tables (TDS) must route to substitution: {q:?}"
+        );
         let q = detect_metadata_query(
             "SELECT * FROM sys.columns WHERE TABLE_NAME = 'users'",
             Dialect::TDS,
         )
         .unwrap();
         assert!(
-            matches!(q, Some(MetadataQuery::SysColumns { ref table }) if table == "users"),
-            "got: {q:?}"
+            q.is_none(),
+            "sys.columns (TDS) must route to substitution: {q:?}"
         );
+        // The legacy flat system tables stay on the whole-query emulation.
+        let q = detect_metadata_query("SELECT * FROM sysobjects", Dialect::TDS).unwrap();
+        assert!(matches!(q, Some(MetadataQuery::SysTables)), "got: {q:?}");
+        // Non-TDS callers keep the old whole-query `sys.*` emulation.
+        let q = detect_metadata_query("SELECT * FROM sys.tables", Dialect::MySQL).unwrap();
+        assert!(matches!(q, Some(MetadataQuery::SysTables)), "got: {q:?}");
+        // Stored procedures.
         let q = detect_metadata_query("EXEC sp_tables", Dialect::TDS).unwrap();
         assert!(matches!(q, Some(MetadataQuery::SysTables)), "got: {q:?}");
         let q = detect_metadata_query("EXEC sp_columns 'users'", Dialect::TDS).unwrap();
         assert!(
-            matches!(q, Some(MetadataQuery::SysColumns { .. })),
+            matches!(q, Some(MetadataQuery::SpColumns { ref table }) if table == "users"),
             "got: {q:?}"
         );
+        // Version-suffixed sp_columns families (mssql-jdbc / Hibernate).
+        for sql in ["sp_columns_100 'users'", "EXEC sp_columns_170 N'users'"] {
+            let q = detect_metadata_query(sql, Dialect::TDS).unwrap();
+            assert!(
+                matches!(q, Some(MetadataQuery::SpColumns { ref table }) if table == "users"),
+                "{sql} -> {q:?}"
+            );
+        }
     }
 
     /// pg_catalog column path (`pg_attribute`) interpolates a sanitized name.
