@@ -704,9 +704,11 @@ impl Session {
                 // idempotently first; the `IF NOT EXISTS` form is a no-op once
                 // they exist. Gated on an actual reference to the overlay-
                 // columns table so ordinary queries pay only one substring scan.
-                if self.dialect == Dialect::MySQL
-                    && sql.contains(litewire_translate::overlay::OVERLAY_COLUMNS)
-                {
+                // Not scoped to a dialect: `information_schema.columns` is
+                // substituted for every frontend, so a Postgres/TDS client's
+                // catalog query references the overlay too and must find it on a
+                // pre-overlay database. The overlay DDL is plain SQLite.
+                if sql.contains(litewire_translate::overlay::OVERLAY_COLUMNS) {
                     for ddl in litewire_translate::overlay::create_overlay_tables() {
                         self.conn
                             .execute(&ddl, &[])

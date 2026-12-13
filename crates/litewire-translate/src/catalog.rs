@@ -145,10 +145,19 @@ fn fallback_type(ptype: &str) -> String {
 /// stack deeply nested repetition overflows.
 fn column_type_expr(et: &str, ptype: &str, ov: &str) -> String {
     let fallback = fallback_type(ptype);
+    // Lowercase the type keyword but keep the parenthesised remainder verbatim.
+    // An `enum`/`set` member list is case-sensitive data (`enum('Alpha','Beta')`),
+    // so folding it to lower case changes the column's domain — a `mysqldump`
+    // replay then fails under strict mode / a `_bin` collation, or silently maps
+    // `'Alpha'` rows to `'alpha'`. `char(36)` / `decimal(10,2)` are unaffected
+    // (their arguments carry no letters). In `column_rows` `et` is a resolved
+    // subquery identifier, so the repeated reference costs nothing there.
     format!(
         "CASE \
          WHEN upper({ptype}) IN ('TINYINT(1)', 'TINYINT') AND {ov} IS NULL THEN 'tinyint(1)' \
          WHEN {et} = '' THEN {fallback} \
+         WHEN instr({et}, '(') > 0 \
+           THEN lower(substr({et}, 1, instr({et}, '(') - 1)) || substr({et}, instr({et}, '(')) \
          ELSE lower({et}) END"
     )
 }

@@ -356,10 +356,17 @@ pub(crate) fn strip_numeric_paren_groups(sql: &str) -> String {
                 // type length — `char(36)`, `varchar(255)`, `binary(16)` —
                 // that type fidelity must preserve into the stored schema;
                 // before this it was stripped like a display width, which is
-                // why those lengths never survived CREATE (design §6.1). Only
-                // `tinyint(1)` is kept among integers (the boolean idiom);
-                // every other display width and index-prefix length is still
-                // stripped, since sqlparser 0.57 cannot parse the latter.
+                // why those lengths never survived CREATE (design §6.1). The
+                // single-argument precision of a `decimal(10)` and the
+                // fractional-seconds precision of a `datetime(6)` /
+                // `timestamp(6)` / `time(3)` are the same kind of real detail —
+                // `faithful_mysql` renders them, but only if the width reaches
+                // sqlparser, so they must survive the strip too. (`decimal(p,s)`
+                // already survives: a comma stops the single-integer scan above,
+                // so its group is never a strip candidate.) Only `tinyint(1)` is
+                // kept among integers (the boolean idiom); every other display
+                // width and index-prefix length is still stripped, since
+                // sqlparser 0.57 cannot parse the latter.
                 let keep_type_width = trailing_token_is_any(
                     &out,
                     &[
@@ -370,6 +377,12 @@ pub(crate) fn strip_numeric_paren_groups(sql: &str) -> String {
                         b"nvarchar",
                         b"binary",
                         b"varbinary",
+                        b"decimal",
+                        b"numeric",
+                        b"dec",
+                        b"datetime",
+                        b"timestamp",
+                        b"time",
                     ],
                 );
                 if !keep_tinyint_one && !keep_type_width {

@@ -96,6 +96,8 @@ async fn declared_types_are_faithful_on_turso() {
          id char(36) NOT NULL, \
          name varchar(255) NOT NULL, \
          price decimal(10,2), \
+         qty decimal(10), \
+         created datetime(6), \
          bin binary(16), \
          flag tinyint(1), \
          PRIMARY KEY (id))",
@@ -121,6 +123,10 @@ async fn declared_types_are_faithful_on_turso() {
         ("id", "char", "char(36)"),
         ("name", "varchar", "varchar(255)"),
         ("price", "decimal", "decimal(10,2)"),
+        // Single-argument precision survives on Turso too: the width is read
+        // from the overlay, never from the lossy pragma.
+        ("qty", "decimal", "decimal(10)"),
+        ("created", "datetime", "datetime(6)"),
         ("bin", "binary", "binary(16)"),
         ("flag", "tinyint", "tinyint(1)"),
     ];

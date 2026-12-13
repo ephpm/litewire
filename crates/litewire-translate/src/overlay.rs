@@ -450,7 +450,8 @@ mod tests {
         // backend whose pragma drops the width (Turso: `char(36)` -> `char`).
         let joined = maintenance(&parse(
             "CREATE TABLE posts (id char(36) NOT NULL, title varchar(255), \
-             amount decimal(10,2), raw binary(16))",
+             amount decimal(10,2), qty decimal(10), raw binary(16), \
+             created datetime(6), seen time(3))",
         ))
         .join("\n");
         assert!(joined.contains("'id'"), "no id row: {joined}");
@@ -465,6 +466,21 @@ mod tests {
         assert!(
             joined.contains("'decimal(10,2)'"),
             "decimal(10,2) not stored: {joined}"
+        );
+        // Single-argument precision must survive the numeric-paren strip too:
+        // before the keep-list was extended, `decimal(10)` / `datetime(6)` /
+        // `time(3)` arrived at sqlparser already widthless and stored bare.
+        assert!(
+            joined.contains("'decimal(10)'"),
+            "decimal(10) not stored: {joined}"
+        );
+        assert!(
+            joined.contains("'datetime(6)'"),
+            "datetime(6) not stored: {joined}"
+        );
+        assert!(
+            joined.contains("'time(3)'"),
+            "time(3) not stored: {joined}"
         );
         assert!(
             joined.contains("'binary(16)'"),
