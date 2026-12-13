@@ -57,21 +57,37 @@ pub(crate) fn sql_str(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// The SQLite expression that recovers a column's **declared type** from its
-/// stored `pragma_table_info.type`, implementing the resolver's lookup order
-/// (design §6.3) in SQL so `information_schema` and `SHOW [FULL] COLUMNS`
-/// report what the app declared.
+/// The `_litewire_columns` overlay's declared type for this column, or SQL
+/// `NULL` when there is no overlay row. The `o` alias is the `LEFT JOIN` to
+/// [`crate::overlay::OVERLAY_COLUMNS`] that [`column_rows`] establishes.
+///
+/// The resolver consults the overlay **first** (design §6.3), and type fidelity
+/// now populates it for every faithfully-captured column — the full declared
+/// text, verbatim and with no affinity anchor: `char(36)`, `decimal(10,2)`, a
+/// `binary(16)` width, an `enum`/`set` value list. This is what makes
+/// reflection backend-independent. SQLite's own storage schema keeps `char(36)`
+/// verbatim, but Turso's `pragma_table_info` normalizes it to bare `char` and
+/// drops the `(36)`; reading the overlay first means the pragma is never
+/// trusted for a type a backend could lose.
+///
+/// A query that references this must join `_litewire_columns AS o`; the wire
+/// serving path ensures the overlay tables exist before running such SQL.
+const OVERLAY_TYPE: &str = "NULLIF(TRIM(COALESCE(o.declared_type, '')), '')";
+
+/// The declared type recovered from the stored `pragma_table_info.type`
+/// (affinity anchor stripped), or `''` for a bare affinity / empty type.
 ///
 /// Type fidelity ([`crate::types`]) preserves the declared type into the
 /// stored schema — verbatim (`char(36)`, `varchar(255)`), or behind an
 /// affinity anchor word when a verbatim type would resolve to a different
 /// SQLite affinity (`BLOB binary(16)`, `TEXT datetime`, `REAL decimal(10,2)`).
-/// This expression strips any such anchor. A *bare* affinity word
+/// This strips any such anchor. A *bare* affinity word
 /// (`INTEGER`/`REAL`/`TEXT`/`BLOB`/`NUMERIC`) or an empty type carries no
 /// declared type — every pre-fidelity (collapsed) column, and still every
 /// integer/float/text/blob under the current policy — and yields `''`, routing
-/// [`FALLBACK_TYPE`] to today's representative MySQL type.
-const EFFECTIVE_TYPE: &str = "(CASE \
+/// the affinity fallback to today's representative MySQL type. It is the
+/// second step of [`effective_type`], consulted only when the overlay is empty.
+const PRAGMA_EFFECTIVE_TYPE: &str = "(CASE \
     WHEN p.type = '' THEN '' \
     WHEN upper(p.type) IN ('INTEGER', 'REAL', 'TEXT', 'BLOB', 'NUMERIC') THEN '' \
     WHEN upper(p.type) LIKE 'TEXT %' THEN substr(p.type, 6) \
@@ -81,56 +97,90 @@ const EFFECTIVE_TYPE: &str = "(CASE \
     WHEN upper(p.type) LIKE 'NUMERIC %' THEN substr(p.type, 9) \
     ELSE p.type END)";
 
-/// Today's affinity fallback, used when [`EFFECTIVE_TYPE`] is `''` (a bare
+/// The resolver's effective declared type in SQL (design §6.3): the
+/// `_litewire_columns` overlay row first, else the type recovered from
+/// `pragma_table_info`. Still `''` only when neither carries a declared type
+/// (a bare affinity), which routes to the affinity fallback. Every caller must
+/// have `_litewire_columns AS o` joined (see [`OVERLAY_TYPE`]).
+///
+/// This is the one place the overlay-first order lives, so it is foundational
+/// and backend-independent: `information_schema.columns`, `SHOW [FULL] COLUMNS`
+/// and `DESCRIBE` all build on it and so reflect faithfully on Turso, where the
+/// bare pragma would have reported `char` for `char(36)`.
+fn effective_type() -> String {
+    format!(
+        "(CASE WHEN {OVERLAY_TYPE} IS NOT NULL THEN {OVERLAY_TYPE} ELSE {PRAGMA_EFFECTIVE_TYPE} END)"
+    )
+}
+
+/// Today's affinity fallback, used when the effective type is `''` (a bare
 /// storage affinity): integer → `bigint`, real/numeric → `double`, text →
 /// `longtext`, blob → `longblob`. `longtext`/`longblob` keep clients from
-/// applying a length cap (WordPress's `wpdb` reads this).
-const FALLBACK_TYPE: &str = "CASE \
-    WHEN p.type = '' OR upper(p.type) = 'TEXT' THEN 'longtext' \
-    WHEN upper(p.type) = 'INTEGER' THEN 'bigint' \
-    WHEN upper(p.type) IN ('REAL', 'NUMERIC') THEN 'double' \
-    WHEN upper(p.type) = 'BLOB' THEN 'longblob' \
-    ELSE 'longtext' END";
+/// applying a length cap (WordPress's `wpdb` reads this). `ptype` is the SQL
+/// expression (or column) holding the raw stored `pragma_table_info.type`.
+fn fallback_type(ptype: &str) -> String {
+    format!(
+        "CASE \
+         WHEN {ptype} = '' OR upper({ptype}) = 'TEXT' THEN 'longtext' \
+         WHEN upper({ptype}) = 'INTEGER' THEN 'bigint' \
+         WHEN upper({ptype}) IN ('REAL', 'NUMERIC') THEN 'double' \
+         WHEN upper({ptype}) = 'BLOB' THEN 'longblob' \
+         ELSE 'longtext' END"
+    )
+}
 
 /// MySQL `COLUMN_TYPE` (full declaration, e.g. `char(36)`): the resolved
 /// declared type, or the affinity fallback for a bare type. `tinyint(1)` /
 /// `TINYINT` (the boolean idiom; Turso normalizes away the width) is reported
-/// as `tinyint(1)` so ORMs cast the column to bool.
-fn column_type_expr() -> String {
+/// as `tinyint(1)` so ORMs cast the column to bool — but only when the overlay
+/// carries nothing (`ov IS NULL`), so an explicit overlay declared type always
+/// wins.
+///
+/// The three arguments are SQL expressions (or short column identifiers from an
+/// enclosing subquery) for the resolved effective type `et`, the raw stored
+/// type `ptype`, and the overlay declared type `ov` (SQL `NULL` when absent).
+/// Taking them as identifiers lets the caller resolve `et` once in a subquery
+/// rather than inline the whole resolver CASE at every use — which keeps the
+/// generated SQL shallow enough for Turso's recursive-descent parser, whose
+/// stack deeply nested repetition overflows.
+fn column_type_expr(et: &str, ptype: &str, ov: &str) -> String {
+    let fallback = fallback_type(ptype);
     format!(
         "CASE \
-         WHEN upper(p.type) IN ('TINYINT(1)', 'TINYINT') THEN 'tinyint(1)' \
-         WHEN {EFFECTIVE_TYPE} = '' THEN {FALLBACK_TYPE} \
-         ELSE lower({EFFECTIVE_TYPE}) END"
+         WHEN upper({ptype}) IN ('TINYINT(1)', 'TINYINT') AND {ov} IS NULL THEN 'tinyint(1)' \
+         WHEN {et} = '' THEN {fallback} \
+         ELSE lower({et}) END"
     )
 }
 
 /// MySQL `DATA_TYPE` (bare name, e.g. `char`): [`column_type_expr`] with the
-/// `(length)` / `(p,s)` suffix removed.
-fn data_type_expr() -> String {
+/// `(length)` / `(p,s)` / value-list suffix removed. See [`column_type_expr`]
+/// for the arguments.
+fn data_type_expr(et: &str, ptype: &str, ov: &str) -> String {
+    let fallback = fallback_type(ptype);
     let base = format!(
-        "CASE WHEN instr({EFFECTIVE_TYPE}, '(') > 0 \
-         THEN substr({EFFECTIVE_TYPE}, 1, instr({EFFECTIVE_TYPE}, '(') - 1) \
-         ELSE {EFFECTIVE_TYPE} END"
+        "CASE WHEN instr({et}, '(') > 0 \
+         THEN substr({et}, 1, instr({et}, '(') - 1) \
+         ELSE {et} END"
     );
     format!(
         "CASE \
-         WHEN upper(p.type) IN ('TINYINT(1)', 'TINYINT') THEN 'tinyint' \
-         WHEN {EFFECTIVE_TYPE} = '' THEN {FALLBACK_TYPE} \
+         WHEN upper({ptype}) IN ('TINYINT(1)', 'TINYINT') AND {ov} IS NULL THEN 'tinyint' \
+         WHEN {et} = '' THEN {fallback} \
          ELSE lower(trim({base})) END"
     )
 }
 
 /// SQLite condition: does the column reflect as a character/text type (so it
 /// reports a charset, collation and character length)? Checks the resolved
-/// declared type, not the raw stored type, so an affinity anchor word does not
-/// make `TEXT datetime` look text-typed.
-fn is_text_expr() -> String {
+/// declared type `et`, not the raw stored type, so an affinity anchor word does
+/// not make `TEXT datetime` look text-typed. `ptype` is the raw stored type.
+fn is_text_expr(et: &str, ptype: &str) -> String {
     format!(
-        "(CASE WHEN {EFFECTIVE_TYPE} = '' THEN (p.type = '' OR upper(p.type) = 'TEXT') \
-         ELSE (upper({EFFECTIVE_TYPE}) LIKE '%CHAR%' OR upper({EFFECTIVE_TYPE}) LIKE '%TEXT%' \
-               OR upper({EFFECTIVE_TYPE}) LIKE '%CLOB%' OR upper({EFFECTIVE_TYPE}) LIKE 'ENUM%' \
-               OR upper({EFFECTIVE_TYPE}) LIKE 'SET%') END)"
+        "(CASE WHEN {et} = '' THEN ({ptype} = '' OR upper({ptype}) = 'TEXT') \
+         ELSE (upper({et}) LIKE '%CHAR%' OR upper({et}) LIKE '%TEXT%' \
+               OR upper({et}) LIKE '%CLOB%' OR upper({et}) LIKE 'ENUM%' \
+               OR upper({et}) LIKE 'SET%') END)"
     )
 }
 
@@ -207,7 +257,17 @@ pub(crate) fn table_rows() -> String {
 }
 
 /// `information_schema.COLUMNS`-shaped rows for the covered tables.
+///
+/// Built as an inner subquery that resolves each column's effective declared
+/// type (`et`), raw stored type (`ptype`) and overlay declared type (`ov`)
+/// **once** into named columns, wrapped by an outer projection that derives
+/// every MySQL field from those short identifiers. Resolving once matters: the
+/// overlay-first resolver CASE is large, and inlining it at each type-detail
+/// field (`DATA_TYPE`, `COLUMN_TYPE`, the text/length checks) produced SQL deep
+/// enough to overflow Turso's recursive-descent parser.
 pub(crate) fn column_rows(tables: Tables<'_>) -> String {
+    // ── inner subquery: resolve each column's type once, LEFT-joining the
+    //    overlay so the declared type survives a backend pragma that drops it ─
     // UNI: the column is the whole of a single-column UNIQUE index.
     // MUL: the column leads some other index. (PRI > UNI > MUL, as MySQL.)
     let uni = "EXISTS (SELECT 1 FROM pragma_index_list(m.name) AS il \
@@ -223,16 +283,33 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
     // PK still collapses to `INTEGER` to keep the rowid alias.
     let auto = "p.pk = 1 AND upper(p.type) = 'INTEGER' \
                 AND (SELECT count(*) FROM pragma_table_info(m.name) AS q WHERE q.pk > 0) = 1";
-    let data_type = data_type_expr();
-    let column_type = column_type_expr();
-    let is_text = is_text_expr();
+    let et = effective_type();
+    let inner = format!(
+        "SELECT m.name AS tname, p.cid AS cid, p.name AS cname, \
+         p.\"notnull\" AS c_notnull, p.pk AS c_pk, \
+         {COLUMN_DEFAULT} AS col_default, \
+         {et} AS et, {OVERLAY_TYPE} AS ov, p.type AS ptype, \
+         CASE WHEN {uni} THEN 1 ELSE 0 END AS is_uni, \
+         CASE WHEN {mul} THEN 1 ELSE 0 END AS is_mul, \
+         CASE WHEN {auto} THEN 1 ELSE 0 END AS is_auto \
+         FROM {} JOIN pragma_table_info(m.name) AS p \
+         LEFT JOIN {OVERLAY_COLUMNS} AS o \
+           ON o.table_name = m.name COLLATE NOCASE AND o.column_name = p.name COLLATE NOCASE",
+        tables.source(),
+        OVERLAY_COLUMNS = crate::overlay::OVERLAY_COLUMNS,
+    );
+
+    // ── outer projection: derive every MySQL field from the resolved columns ─
+    let data_type = data_type_expr("et", "ptype", "ov");
+    let column_type = column_type_expr("et", "ptype", "ov");
+    let is_text = is_text_expr("et", "ptype");
     format!(
         "SELECT 'def' AS TABLE_CATALOG, '{SCHEMA_NAME}' AS TABLE_SCHEMA, \
-         m.name COLLATE NOCASE AS TABLE_NAME, \
-         p.name COLLATE NOCASE AS COLUMN_NAME, \
-         p.cid + 1 AS ORDINAL_POSITION, \
-         {COLUMN_DEFAULT} AS COLUMN_DEFAULT, \
-         CASE WHEN p.\"notnull\" = 1 OR p.pk > 0 THEN 'NO' ELSE 'YES' END AS IS_NULLABLE, \
+         tname COLLATE NOCASE AS TABLE_NAME, \
+         cname COLLATE NOCASE AS COLUMN_NAME, \
+         cid + 1 AS ORDINAL_POSITION, \
+         col_default AS COLUMN_DEFAULT, \
+         CASE WHEN c_notnull = 1 OR c_pk > 0 THEN 'NO' ELSE 'YES' END AS IS_NULLABLE, \
          {data_type} AS DATA_TYPE, \
          CASE WHEN {is_text} THEN 4294967295 END AS CHARACTER_MAXIMUM_LENGTH, \
          CASE WHEN {is_text} THEN 4294967295 END AS CHARACTER_OCTET_LENGTH, \
@@ -240,13 +317,12 @@ pub(crate) fn column_rows(tables: Tables<'_>) -> String {
          CASE WHEN {is_text} THEN 'utf8mb4' END AS CHARACTER_SET_NAME, \
          CASE WHEN {is_text} THEN 'utf8mb4_unicode_ci' END AS COLLATION_NAME, \
          {column_type} AS COLUMN_TYPE, \
-         CASE WHEN p.pk > 0 THEN 'PRI' WHEN {uni} THEN 'UNI' WHEN {mul} THEN 'MUL' ELSE '' END \
-           AS COLUMN_KEY, \
-         CASE WHEN {auto} THEN 'auto_increment' ELSE '' END AS EXTRA, \
+         CASE WHEN c_pk > 0 THEN 'PRI' WHEN is_uni = 1 THEN 'UNI' WHEN is_mul = 1 THEN 'MUL' \
+           ELSE '' END AS COLUMN_KEY, \
+         CASE WHEN is_auto = 1 THEN 'auto_increment' ELSE '' END AS EXTRA, \
          'select,insert,update,references' AS PRIVILEGES, \
          '' AS COLUMN_COMMENT, '' AS GENERATION_EXPRESSION, NULL AS SRS_ID \
-         FROM {} JOIN pragma_table_info(m.name) AS p",
-        tables.source()
+         FROM ({inner}) AS c"
     )
 }
 

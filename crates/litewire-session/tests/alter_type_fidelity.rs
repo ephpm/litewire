@@ -148,9 +148,26 @@ async fn ddl_with_overlay_reports_ddl_result_not_overlay_insert() {
         1,
     );
 
-    // MODIFY off enum removes the stale enum overlay row (so the column stops
-    // reflecting as an enum), atomically with the table rebuild.
+    // MODIFY off enum replaces the stale enum overlay row with the new faithful
+    // declared type (`varchar(50)` is a width-bearing type, so it carries its
+    // own overlay row), atomically with the table rebuild. The column stops
+    // reflecting as an enum and starts reflecting as varchar(50) — including on
+    // a backend whose pragma would report the width away.
     ok_affected(&mut s, "ALTER TABLE evt MODIFY status varchar(50)").await;
+    assert_eq!(
+        one_text(
+            &mut s,
+            "SELECT declared_type FROM _litewire_columns \
+             WHERE table_name = 'evt' AND column_name = 'status'",
+        )
+        .await,
+        "varchar(50)",
+        "MODIFY did not refresh the overlay to the new declared type",
+    );
+
+    // MODIFY to a plain integer collapses to a bare affinity and removes the
+    // overlay row entirely.
+    ok_affected(&mut s, "ALTER TABLE evt MODIFY status bigint").await;
     assert_eq!(
         count(
             &mut s,
@@ -158,6 +175,6 @@ async fn ddl_with_overlay_reports_ddl_result_not_overlay_insert() {
         )
         .await,
         0,
-        "stale enum overlay row survived MODIFY",
+        "bigint should carry no overlay row",
     );
 }

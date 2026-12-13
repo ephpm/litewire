@@ -903,6 +903,13 @@ mod tests {
             "CREATE TABLE t (id INTEGER PRIMARY KEY, email VARCHAR(191), \
              KEY email_idx (email) COMMENT 'lookup')",
         );
+        // The type-fidelity overlay writes name a `comment` column; they are
+        // bookkeeping, not the translated DDL under test, so drop them before
+        // checking the COMMENT keyword was stripped.
+        let v: Vec<String> = v
+            .into_iter()
+            .filter(|s| !crate::overlay::is_overlay_write(s))
+            .collect();
         let joined = v.join(" ; ");
         assert!(
             !joined.to_ascii_uppercase().contains("COMMENT"),
@@ -959,8 +966,18 @@ mod tests {
 
     #[test]
     fn parenthesized_add_columns() {
-        let v =
-            sqls("alter table login add (tied_to INT (11), app INT (11), paypal VARCHAR (100))");
+        // Drop the type-fidelity overlay bookkeeping (the width-bearing
+        // `paypal varchar(100)` / `decimal(10,2)` columns write declared_type
+        // rows) so the ADD COLUMN translation is what is asserted.
+        let no_overlay = |sql: &str| -> Vec<String> {
+            sqls(sql)
+                .into_iter()
+                .filter(|s| !crate::overlay::is_overlay_write(s))
+                .collect()
+        };
+        let v = no_overlay(
+            "alter table login add (tied_to INT (11), app INT (11), paypal VARCHAR (100))",
+        );
         assert_eq!(
             v,
             [
@@ -970,7 +987,7 @@ mod tests {
                 "ALTER TABLE login ADD COLUMN paypal varchar(100)",
             ]
         );
-        let v = sqls("ALTER TABLE lists ADD (a DECIMAL(10, 2) DEFAULT '0.00', b TEXT)");
+        let v = no_overlay("ALTER TABLE lists ADD (a DECIMAL(10, 2) DEFAULT '0.00', b TEXT)");
         assert_eq!(v.len(), 2, "{v:?}");
     }
 

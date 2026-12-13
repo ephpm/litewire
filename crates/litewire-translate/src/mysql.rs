@@ -1651,7 +1651,14 @@ mod tests {
         .unwrap();
         // The table, then one named index per key (MySQL names, scoped to
         // the table): the unique one keeps upserts working, the plain one
-        // keeps the query plans.
+        // keeps the query plans. Type fidelity appends `_litewire_*` overlay
+        // bookkeeping (the width-bearing varchar columns), skipped here.
+        let results: Vec<TranslateResult> = results
+            .into_iter()
+            .filter(
+                |r| !matches!(r, TranslateResult::Sql(s) if crate::overlay::is_overlay_write(s)),
+            )
+            .collect();
         assert_eq!(results.len(), 3, "{results:?}");
         let table = extract_sql(&results[0]).to_ascii_uppercase();
         assert!(
@@ -2174,8 +2181,16 @@ mod tests {
 
     fn one(sql: &str) -> String {
         let results = translate(sql, Dialect::MySQL).unwrap();
-        assert_eq!(results.len(), 1, "{sql}: {results:?}");
-        extract_sql(&results[0]).to_string()
+        // Type fidelity appends `_litewire_*` overlay bookkeeping after the DDL;
+        // these helpers test the translated statement itself, so skip them.
+        let non_overlay: Vec<&TranslateResult> = results
+            .iter()
+            .filter(
+                |r| !matches!(r, TranslateResult::Sql(s) if crate::overlay::is_overlay_write(s)),
+            )
+            .collect();
+        assert_eq!(non_overlay.len(), 1, "{sql}: {results:?}");
+        extract_sql(non_overlay[0]).to_string()
     }
 
     fn is_noop(sql: &str) -> bool {

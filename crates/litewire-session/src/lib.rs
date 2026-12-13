@@ -693,6 +693,27 @@ impl Session {
     ) -> Result<SessionResult, SessionError> {
         match kind {
             StatementKind::Query => {
+                // The type-fidelity catalog views (`information_schema.columns`,
+                // `SHOW [FULL] COLUMNS`, `DESCRIBE`) LEFT JOIN the
+                // `_litewire_columns` overlay so the declared type survives a
+                // backend pragma that drops it (Turso reports `char` for
+                // `char(36)`). A database whose tables all fit SQLite's type
+                // grammar — or that predates the overlay (existing data, before
+                // a re-import/backfill) — never wrote it, so the join target
+                // would be a missing table. Create both overlay tables
+                // idempotently first; the `IF NOT EXISTS` form is a no-op once
+                // they exist. Gated on an actual reference to the overlay-
+                // columns table so ordinary queries pay only one substring scan.
+                if self.dialect == Dialect::MySQL
+                    && sql.contains(litewire_translate::overlay::OVERLAY_COLUMNS)
+                {
+                    for ddl in litewire_translate::overlay::create_overlay_tables() {
+                        self.conn
+                            .execute(&ddl, &[])
+                            .await
+                            .map_err(map_backend_err)?;
+                    }
+                }
                 let rs = self
                     .conn
                     .query(sql, params)

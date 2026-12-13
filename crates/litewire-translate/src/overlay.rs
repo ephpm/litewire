@@ -324,6 +324,18 @@ fn column_extra_parts<'a>(
     options: impl Iterator<Item = &'a ColumnOption>,
 ) -> Option<ColumnExtra> {
     let needs_list = matches!(data_type, DataType::Enum(..) | DataType::Set(_));
+    // A faithfully-captured width/precision/anchor-bearing type (`char(n)`,
+    // `varchar(n)`, `binary(n)`, `varbinary(n)`, `decimal(p,s)`, `datetime`,
+    // `json`, …): the declared form carries detail a backend `pragma_table_info`
+    // can drop. Turso normalizes `char(36)` to bare `char` and reports the width
+    // away, so the stored schema alone no longer round-trips there. Storing the
+    // full declared text in the overlay for every such column makes reflection
+    // backend-independent: the resolver reads the overlay first and never has to
+    // trust the pragma for a type the grammar could lose (design §6.2/§6.3).
+    // The Fable review's prescription — the simplest robust rule — is to write
+    // the declared_type row for every faithfully-captured column, which is
+    // exactly the set [`crate::mysql::faithful_mysql`] recognises.
+    let needs_declared = crate::mysql::faithful_mysql(data_type).is_some();
     let mut charset = None;
     let mut collation = None;
     let mut on_update = None;
@@ -338,6 +350,7 @@ fn column_extra_parts<'a>(
         }
     }
     if !needs_list
+        && !needs_declared
         && charset.is_none()
         && collation.is_none()
         && on_update.is_none()
@@ -431,13 +444,44 @@ mod tests {
     }
 
     #[test]
-    fn plain_table_writes_no_overlay() {
+    fn width_bearing_types_write_declared_type_overlay() {
+        // Faithfully-captured width/precision types must store their full
+        // declared text in the overlay so reflection stays faithful on a
+        // backend whose pragma drops the width (Turso: `char(36)` -> `char`).
+        let joined = maintenance(&parse(
+            "CREATE TABLE posts (id char(36) NOT NULL, title varchar(255), \
+             amount decimal(10,2), raw binary(16))",
+        ))
+        .join("\n");
+        assert!(joined.contains("'id'"), "no id row: {joined}");
+        assert!(
+            joined.contains("'char(36)'"),
+            "char(36) not stored: {joined}"
+        );
+        assert!(
+            joined.contains("'varchar(255)'"),
+            "varchar(255) not stored: {joined}"
+        );
+        assert!(
+            joined.contains("'decimal(10,2)'"),
+            "decimal(10,2) not stored: {joined}"
+        );
+        assert!(
+            joined.contains("'binary(16)'"),
+            "binary(16) not stored: {joined}"
+        );
+    }
+
+    #[test]
+    fn affinity_only_columns_write_no_overlay() {
+        // Integer / text-family columns still collapse to a bare affinity and
+        // need no overlay row — the affinity fallback reflects them faithfully.
         let ops = maintenance(&parse(
-            "CREATE TABLE posts (id char(36) NOT NULL, title varchar(255))",
+            "CREATE TABLE t (a int, b bigint, c text, d longblob, e tinyint(1))",
         ));
         assert!(
             ops.is_empty(),
-            "plain table should need no overlay: {ops:?}"
+            "affinity-only columns should need no overlay: {ops:?}"
         );
     }
 
@@ -492,9 +536,9 @@ mod tests {
 
     #[test]
     fn modify_column_deletes_then_reinserts() {
-        // enum -> varchar: the stale enum overlay row must be removed and no
-        // new row written (varchar needs none), so the column stops reflecting
-        // as an enum.
+        // enum -> varchar(50): the stale enum overlay row is removed and the new
+        // faithful declared type written, so the column reflects as varchar(50),
+        // not as the old enum nor as the pragma's bare `varchar` on Turso.
         let joined = maintenance(&parse("ALTER TABLE t MODIFY s varchar(50)")).join("\n");
         assert!(
             joined.contains(
@@ -503,8 +547,22 @@ mod tests {
             "{joined}"
         );
         assert!(
+            joined.contains("'varchar(50)'"),
+            "varchar(50) declared type not re-inserted: {joined}"
+        );
+
+        // varchar -> bigint: delete the old row and write none — an integer
+        // collapses to a bare affinity and needs no overlay.
+        let joined = maintenance(&parse("ALTER TABLE t MODIFY s bigint")).join("\n");
+        assert!(
+            joined.contains(
+                "DELETE FROM _litewire_columns WHERE table_name = 't' AND column_name = 's'"
+            ),
+            "{joined}"
+        );
+        assert!(
             !joined.contains("INSERT OR"),
-            "varchar needs no overlay row: {joined}"
+            "bigint needs no overlay row: {joined}"
         );
 
         // varchar -> enum: delete the old row, insert the new enum list.
