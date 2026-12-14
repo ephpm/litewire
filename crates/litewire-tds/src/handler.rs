@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
 
 use litewire_backend::{BackendConn, SharedBackend, Value};
+use litewire_session::Session;
 use litewire_translate::{self, Dialect, StatementKind, TranslateResult, classify};
 
 use crate::packet::{self, DEFAULT_PACKET_SIZE, PacketType};
@@ -79,6 +80,21 @@ where
         .await
         .map_err(|e| std::io::Error::other(format!("TDS: failed to open backend session: {e}")))?;
 
+    // Wrap the connection in a litewire `Session` (T-SQL dialect) and
+    // bootstrap the type-fidelity overlay tables once up front, so any catalog
+    // query that LEFT JOINs them (`information_schema` / `sys.*`) finds them on
+    // a fresh database. Execution still uses the session's `conn` escape hatch
+    // directly, because the TDS-specific error numbering and framing below
+    // cannot come from the session's MySQL-shaped error mapping; per-statement
+    // routing (and gating the overlay DDL to catalog statements, as the MySQL
+    // and Postgres paths do) is tracked as TDS translation-layer work. A
+    // failure here is non-fatal: the connection stays up and only a catalog
+    // query that needs the overlay would then fail, exactly as before.
+    let mut lw_session = Session::new(conn, Dialect::TDS);
+    if let Err(e) = lw_session.ensure_overlay().await {
+        warn!("TDS: overlay bootstrap failed, continuing without it: {e}");
+    }
+
     let mut session = TdsSession::new(log_failed_sql);
 
     // Phase 3: Query loop
@@ -93,11 +109,23 @@ where
 
         match msg.packet_type {
             PacketType::SqlBatch => {
-                handle_sql_batch(&mut stream, conn.as_ref(), &msg.payload, &mut session).await?;
+                handle_sql_batch(
+                    &mut stream,
+                    lw_session.conn.as_ref(),
+                    &msg.payload,
+                    &mut session,
+                )
+                .await?;
             }
             PacketType::RpcRequest => {
                 // Basic RPC support: try to extract SQL from sp_executesql.
-                handle_rpc_request(&mut stream, conn.as_ref(), &msg.payload, &mut session).await?;
+                handle_rpc_request(
+                    &mut stream,
+                    lw_session.conn.as_ref(),
+                    &msg.payload,
+                    &mut session,
+                )
+                .await?;
             }
             other => {
                 debug!(?other, "ignoring unexpected TDS packet type");

@@ -235,6 +235,12 @@ pub struct Session {
     /// the client-visible [`Session::in_transaction`] flag.
     in_managed_savepoint: bool,
 
+    /// Whether the type-fidelity overlay tables have been created on this
+    /// session's connection yet. Flipped true by the first
+    /// [`Session::ensure_overlay`] so the idempotent DDL runs at most once
+    /// per session. See [`Session::ensure_overlay`].
+    overlay_ready: bool,
+
     dialect: Dialect,
     cache: Arc<TranslateCache>,
 }
@@ -265,6 +271,7 @@ impl Session {
             user_locks_held: false,
             sql_mode: None,
             in_managed_savepoint: false,
+            overlay_ready: false,
             dialect,
             cache,
         }
@@ -670,6 +677,45 @@ impl Session {
         }
     }
 
+    /// Create the type-fidelity overlay tables (`_litewire_columns`,
+    /// `_litewire_tables`) on this session's connection if they do not already
+    /// exist. Idempotent and once-per-session: a guard flag makes every call
+    /// after the first a no-op, and the DDL itself is `CREATE TABLE IF NOT
+    /// EXISTS`.
+    ///
+    /// The catalog views every frontend substitutes for a client's schema
+    /// introspection (`information_schema.*`, `SHOW [FULL] COLUMNS`,
+    /// `DESCRIBE`, and the Postgres/TDS equivalents) LEFT JOIN the overlay so a
+    /// declared type survives a backend pragma that drops it (Turso reports
+    /// `char` for `char(36)`). The join target must therefore exist even on a
+    /// database that never captured a width-bearing column — a fresh database,
+    /// or one that predates the overlay. Not scoped to a dialect: the
+    /// substitution runs for every frontend, so a Postgres or TDS client's
+    /// catalog query references the overlay too and must find it. The overlay
+    /// DDL is plain SQLite.
+    ///
+    /// Wire frontends that reach the backend through a path *other* than
+    /// [`Session::run_translated`] — e.g. describing a prepared statement via
+    /// the public [`Session::conn`] escape hatch — must call this first so the
+    /// backend can parse a catalog query that joins the overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Db`] if the backend rejects the overlay DDL.
+    pub async fn ensure_overlay(&mut self) -> Result<(), SessionError> {
+        if self.overlay_ready {
+            return Ok(());
+        }
+        for ddl in litewire_translate::overlay::create_overlay_tables() {
+            self.conn
+                .execute(&ddl, &[])
+                .await
+                .map_err(map_backend_err)?;
+        }
+        self.overlay_ready = true;
+        Ok(())
+    }
+
     /// Execute one already-translated SQLite statement of a known
     /// [`StatementKind`], updating transaction state for
     /// [`StatementKind::Transaction`] statements.
@@ -693,28 +739,17 @@ impl Session {
     ) -> Result<SessionResult, SessionError> {
         match kind {
             StatementKind::Query => {
-                // The type-fidelity catalog views (`information_schema.columns`,
-                // `SHOW [FULL] COLUMNS`, `DESCRIBE`) LEFT JOIN the
-                // `_litewire_columns` overlay so the declared type survives a
-                // backend pragma that drops it (Turso reports `char` for
-                // `char(36)`). A database whose tables all fit SQLite's type
-                // grammar — or that predates the overlay (existing data, before
-                // a re-import/backfill) — never wrote it, so the join target
-                // would be a missing table. Create both overlay tables
-                // idempotently first; the `IF NOT EXISTS` form is a no-op once
-                // they exist. Gated on an actual reference to the overlay-
-                // columns table so ordinary queries pay only one substring scan.
-                // Not scoped to a dialect: `information_schema.columns` is
-                // substituted for every frontend, so a Postgres/TDS client's
-                // catalog query references the overlay too and must find it on a
-                // pre-overlay database. The overlay DDL is plain SQLite.
-                if sql.contains(litewire_translate::overlay::OVERLAY_COLUMNS) {
-                    for ddl in litewire_translate::overlay::create_overlay_tables() {
-                        self.conn
-                            .execute(&ddl, &[])
-                            .await
-                            .map_err(map_backend_err)?;
-                    }
+                // A catalog view that LEFT JOINs the type-fidelity overlay
+                // (`information_schema.*`, `SHOW [FULL] COLUMNS`, `SHOW
+                // CREATE`, and the Postgres/TDS equivalents) needs the overlay
+                // tables to exist even on a database that never captured a
+                // width-bearing column. Create them lazily, only when the
+                // translated statement actually names the overlay, so an
+                // ordinary query (and anything that perturbs the backend by
+                // writing, e.g. `ATTACH`/DDL) is untouched. Not scoped to a
+                // dialect: the substitution runs for every frontend.
+                if litewire_translate::overlay::references_overlay(sql) {
+                    self.ensure_overlay().await?;
                 }
                 let rs = self
                     .conn

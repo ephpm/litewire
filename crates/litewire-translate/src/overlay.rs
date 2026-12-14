@@ -32,6 +32,18 @@ pub const OVERLAY_COLUMNS: &str = "_litewire_columns";
 /// Table holding per-table overlay metadata.
 pub const OVERLAY_TABLES: &str = "_litewire_tables";
 
+/// Does `sql` read from the type-fidelity overlay? True when the (already
+/// translated) statement names either overlay table, which is exactly the set
+/// of catalog views that LEFT JOIN it (`information_schema.*`, `SHOW [FULL]
+/// COLUMNS`, `SHOW CREATE`, and the Postgres/TDS equivalents). Callers use it
+/// to create the overlay tables lazily, only for a statement that needs them —
+/// never for an ordinary query, so a plain `SELECT`/`ATTACH`/DML statement
+/// pays no overlay DDL.
+#[must_use]
+pub fn references_overlay(sql: &str) -> bool {
+    sql.contains(OVERLAY_COLUMNS) || sql.contains(OVERLAY_TABLES)
+}
+
 /// `CREATE TABLE IF NOT EXISTS` for both overlay tables, idempotent so any
 /// write path can run them first.
 #[must_use]
@@ -478,10 +490,7 @@ mod tests {
             joined.contains("'datetime(6)'"),
             "datetime(6) not stored: {joined}"
         );
-        assert!(
-            joined.contains("'time(3)'"),
-            "time(3) not stored: {joined}"
-        );
+        assert!(joined.contains("'time(3)'"), "time(3) not stored: {joined}");
         assert!(
             joined.contains("'binary(16)'"),
             "binary(16) not stored: {joined}"
