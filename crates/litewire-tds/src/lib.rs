@@ -6,6 +6,7 @@
 
 mod handler;
 mod packet;
+mod rpc;
 mod token;
 
 use std::net::SocketAddr;

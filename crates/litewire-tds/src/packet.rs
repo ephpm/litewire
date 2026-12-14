@@ -19,6 +19,7 @@ pub const DEFAULT_PACKET_SIZE: usize = 4096;
 pub enum PacketType {
     SqlBatch = 0x01,
     RpcRequest = 0x03,
+    TransactionManager = 0x0E,
     Response = 0x04,
     Login7 = 0x10,
     PreLogin = 0x12,
@@ -29,6 +30,7 @@ impl PacketType {
         match b {
             0x01 => Some(Self::SqlBatch),
             0x03 => Some(Self::RpcRequest),
+            0x0E => Some(Self::TransactionManager),
             0x04 => Some(Self::Response),
             0x10 => Some(Self::Login7),
             0x12 => Some(Self::PreLogin),

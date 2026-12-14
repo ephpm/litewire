@@ -40,6 +40,13 @@ impl VisitorMut for SqliteStringEscaper {
     type Break = ();
 
     fn pre_visit_value(&mut self, value: &mut Value) -> ControlFlow<Self::Break> {
+        // T-SQL `N'...'` national literals: SQLite has no `N` prefix, and its
+        // strings are already Unicode, so re-emit as a plain quoted literal
+        // (then escape below like any other). EF Core emits one per string
+        // constant.
+        if let Value::NationalStringLiteral(s) = value {
+            *value = Value::SingleQuotedString(std::mem::take(s));
+        }
         if let Value::SingleQuotedString(s) = value {
             // Only touch the value if it actually contains a quote — the common
             // case (no embedded quote) needs no allocation and `Display`
@@ -1042,5 +1049,32 @@ mod tests {
         let sql = translate_sql("DROP TABLE IF EXISTS temp_data", Dialect::PostgreSQL);
         assert_contains(&sql, "DROP TABLE IF EXISTS");
         assert_contains(&sql, "temp_data");
+    }
+
+    #[test]
+    fn tsql_national_literal_loses_n_prefix() {
+        let sql = translate_sql(
+            "SELECT * FROM t WHERE name = N'O''Brien' AND x = N'plain'",
+            Dialect::TDS,
+        );
+        assert!(!sql.contains("N'"), "N prefix leaked: {sql}");
+        assert_contains(&sql, "'O''Brien'");
+        assert_contains(&sql, "'plain'");
+    }
+
+    #[test]
+    fn tsql_national_literal_in_insert() {
+        let sql = translate_sql("INSERT INTO t (name) VALUES (N'Zoe')", Dialect::TDS);
+        assert!(!sql.contains("N'"), "N prefix leaked: {sql}");
+        assert_contains(&sql, "'Zoe'");
+        let sql = translate_sql("INSERT INTO t (id, v) VALUES (@P1, N'it''s')", Dialect::TDS);
+        assert!(!sql.contains("N'"), "N prefix leaked: {sql}");
+        assert_contains(&sql, "'it''s'");
+    }
+
+    #[test]
+    fn tsql_named_param_preserved() {
+        let sql = translate_sql("SELECT * FROM t WHERE id = @p0", Dialect::TDS);
+        assert_contains(&sql, "@p0");
     }
 }
