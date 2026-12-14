@@ -1021,6 +1021,14 @@ impl BackendConn for TursoConn {
         result
     }
 
+    /// The Turso engine does not enforce foreign keys (and a table rebuild
+    /// cannot cascade here), so there is nothing to suspend or restore: report
+    /// "no enforcement" and leave the connection exactly as it was, rather than
+    /// issuing a `PRAGMA` that could switch enforcement *on* for the session.
+    async fn set_foreign_keys(&self, _enabled: bool) -> Result<Option<bool>, BackendError> {
+        Ok(None)
+    }
+
     async fn describe_columns(&self, sql: &str) -> Result<Vec<Column>, BackendError> {
         let mut state = self.conn.lock().await;
         self.enter_gate(&mut state).await;

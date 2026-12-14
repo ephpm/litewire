@@ -265,6 +265,11 @@ enum Job {
         params: Vec<Value>,
         reply: oneshot::Sender<Result<ExecuteResult, BackendError>>,
     },
+    /// Switch foreign-key enforcement, replying with the prior state.
+    SetForeignKeys {
+        enabled: bool,
+        reply: oneshot::Sender<Result<Option<bool>, BackendError>>,
+    },
     /// Describe a prepared statement's columns without executing it.
     Describe {
         sql: String,
@@ -393,6 +398,9 @@ fn session_loop(
             }
             Job::Describe { sql, reply } => {
                 let _ = reply.send(run_describe(&conn, &sql));
+            }
+            Job::SetForeignKeys { enabled, reply } => {
+                let _ = reply.send(run_set_foreign_keys(&conn, enabled));
             }
             Job::EndSession { back } => {
                 // `back` is dropped with the `else` branch, which leaves no
@@ -1132,6 +1140,32 @@ fn run_execute(
     })
 }
 
+/// Set `PRAGMA foreign_keys` and return the prior value. Worker thread only.
+///
+/// SQLite ignores this pragma -- reporting success -- while a transaction or
+/// savepoint is open, so the value is read back and a mismatch is an error
+/// rather than a silent no-op (a no-op here lets a table rebuild cascade-delete
+/// child rows).
+fn run_set_foreign_keys(conn: &Connection, enabled: bool) -> Result<Option<bool>, BackendError> {
+    let read = || -> Result<bool, BackendError> {
+        conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+            .map(|v| v != 0)
+            .map_err(|e| BackendError::Sqlite(e.to_string()))
+    };
+    let prior = read()?;
+    if prior == enabled {
+        return Ok(Some(prior));
+    }
+    conn.pragma_update(None, "foreign_keys", enabled)
+        .map_err(|e| BackendError::Sqlite(e.to_string()))?;
+    if read()? != enabled {
+        return Err(BackendError::Other(
+            "PRAGMA foreign_keys was ignored: it cannot change inside a transaction".into(),
+        ));
+    }
+    Ok(Some(prior))
+}
+
 /// Describe a prepared statement's columns without executing it. Worker
 /// thread only.
 fn run_describe(conn: &Connection, sql: &str) -> Result<Vec<Column>, BackendError> {
@@ -1162,6 +1196,14 @@ impl BackendConn for RusqliteConn {
                 sql: sql.to_string(),
                 reply,
             })
+            .map_err(|_| worker_gone())?;
+        wait.await.map_err(|_| worker_gone())?
+    }
+
+    async fn set_foreign_keys(&self, enabled: bool) -> Result<Option<bool>, BackendError> {
+        let (reply, wait) = oneshot::channel();
+        self.tx
+            .send(Job::SetForeignKeys { enabled, reply })
             .map_err(|_| worker_gone())?;
         wait.await.map_err(|_| worker_gone())?
     }

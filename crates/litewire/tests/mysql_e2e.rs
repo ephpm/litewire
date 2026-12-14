@@ -823,3 +823,176 @@ async fn alter_table_add_and_drop_foreign_key_rebuilds_and_preserves_rows() {
 
     drop(conn);
 }
+
+/// Rebuilding a *referenced* (parent) table must not touch its children.
+///
+/// The rebuild drops the old table, and with foreign keys enforced a `DROP
+/// TABLE` of a parent performs an implicit `DELETE` that fires `ON DELETE
+/// CASCADE` -- silently wiping the child rows. SQLite's documented
+/// table-rebuild procedure turns enforcement off around the rebuild.
+#[tokio::test]
+async fn rebuilding_a_parent_table_does_not_cascade_delete_children() {
+    init_tracing();
+    let port = free_port().await;
+    let _server = start_litewire(port).await;
+    let mut conn = connect(port).await;
+
+    conn.query_drop("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "ALTER TABLE posts ADD CONSTRAINT fk \
+         FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO users (id, name) VALUES (1, 'Alice')")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO posts (id, user_id, title) VALUES (10, 1, 'hello')")
+        .await
+        .unwrap();
+
+    // The FK is really there (and enforced on this backend).
+    let master: Vec<(String,)> = conn
+        .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'")
+        .await
+        .unwrap();
+    assert!(
+        master[0]
+            .0
+            .to_ascii_uppercase()
+            .contains("ON DELETE CASCADE")
+    );
+
+    // Rebuild the PARENT.
+    conn.query_drop("ALTER TABLE users MODIFY name VARCHAR(255) NOT NULL")
+        .await
+        .unwrap();
+
+    let users: Vec<(i64, String)> = conn.query("SELECT id, name FROM users").await.unwrap();
+    assert_eq!(users, vec![(1, "Alice".into())]);
+    let posts: Vec<(i64, i64, String)> = conn
+        .query("SELECT id, user_id, title FROM posts")
+        .await
+        .unwrap();
+    assert_eq!(
+        posts,
+        vec![(10, 1, "hello".into())],
+        "child row was cascade-deleted by the parent rebuild"
+    );
+
+    // Enforcement is back on afterwards: deleting the parent cascades.
+    conn.query_drop("DELETE FROM users WHERE id = 1")
+        .await
+        .unwrap();
+    let left: Vec<(i64,)> = conn.query("SELECT COUNT(*) FROM posts").await.unwrap();
+    assert_eq!(left, vec![(0,)], "FK enforcement was not restored");
+
+    drop(conn);
+}
+
+/// With enforcement suspended for the rebuild, `ADD CONSTRAINT FOREIGN KEY`
+/// over rows that already violate it must still be refused (as MySQL does),
+/// leaving the table untouched and enforcement restored.
+#[tokio::test]
+async fn add_foreign_key_over_orphan_rows_is_refused() {
+    init_tracing();
+    let port = free_port().await;
+    let _server = start_litewire(port).await;
+    let mut conn = connect(port).await;
+
+    conn.query_drop("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER)")
+        .await
+        .unwrap();
+    // FKs are not yet declared, so an orphan row is accepted.
+    conn.query_drop("INSERT INTO posts (id, user_id) VALUES (10, 99)")
+        .await
+        .unwrap();
+
+    let res = conn
+        .query_drop(
+            "ALTER TABLE posts ADD CONSTRAINT fk \
+             FOREIGN KEY (user_id) REFERENCES users (id)",
+        )
+        .await;
+    match res {
+        Err(mysql_async::Error::Server(e)) => {
+            assert_eq!(e.code, 1452, "expected ER_NO_REFERENCED_ROW_2, got {e:?}")
+        }
+        other => panic!("orphan rows must block ADD CONSTRAINT with 1452, got {other:?}"),
+    }
+    // Enforcement was restored: a fresh orphan insert is still checked later.
+    let fk: Vec<(i64,)> = conn.query("PRAGMA foreign_keys").await.unwrap();
+    assert_eq!(fk, vec![(1,)], "FK enforcement not restored after refusal");
+
+    let master: Vec<(String,)> = conn
+        .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'")
+        .await
+        .unwrap();
+    assert!(!master[0].0.to_ascii_uppercase().contains("FOREIGN KEY"));
+    let rows: Vec<(i64,)> = conn.query("SELECT id FROM posts").await.unwrap();
+    assert_eq!(rows, vec![(10,)]);
+
+    drop(conn);
+}
+
+/// A multi-statement packet `BEGIN; ALTER TABLE ... ADD CONSTRAINT ...` flips
+/// the session into a transaction part-way through the packet. Foreign-key
+/// enforcement must neither be suspended for the in-transaction rebuild nor
+/// silently left off afterwards: after COMMIT it is on, orphan inserts are
+/// rejected and a parent delete still cascades.
+#[tokio::test]
+async fn begin_then_add_foreign_key_packet_keeps_enforcement() {
+    init_tracing();
+    let port = free_port().await;
+    let _server = start_litewire(port).await;
+    let mut conn = connect(port).await;
+
+    conn.query_drop("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO users (id, name) VALUES (1, 'Alice')")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO posts (id, user_id) VALUES (10, 1)")
+        .await
+        .unwrap();
+
+    conn.query_drop(
+        "BEGIN; ALTER TABLE posts ADD CONSTRAINT fk \
+         FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE",
+    )
+    .await
+    .expect("multi-statement BEGIN; ALTER ... ADD CONSTRAINT");
+    conn.query_drop("COMMIT").await.unwrap();
+
+    let fk: Vec<(i64,)> = conn.query("PRAGMA foreign_keys").await.unwrap();
+    assert_eq!(fk, vec![(1,)], "FK enforcement leaked off after the packet");
+
+    // An orphan insert is rejected.
+    assert!(
+        conn.query_drop("INSERT INTO posts (id, user_id) VALUES (11, 99)")
+            .await
+            .is_err(),
+        "orphan insert accepted: enforcement is off"
+    );
+
+    // A parent delete still cascades.
+    conn.query_drop("DELETE FROM users WHERE id = 1")
+        .await
+        .unwrap();
+    let left: Vec<(i64,)> = conn.query("SELECT COUNT(*) FROM posts").await.unwrap();
+    assert_eq!(left, vec![(0,)], "parent delete did not cascade");
+
+    drop(conn);
+}
