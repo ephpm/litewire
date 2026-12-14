@@ -127,6 +127,11 @@ impl BackendConn for ScreenedConn {
         self.inner.describe_columns(sql).await
     }
 
+    /// A typed toggle, not SQL, so there is nothing to screen; forward it.
+    async fn set_foreign_keys(&self, enabled: bool) -> Result<Option<bool>, BackendError> {
+        self.inner.set_foreign_keys(enabled).await
+    }
+
     /// Named locks carry no SQL to screen and are scoped by the inner
     /// connection's namespace (the tenant's); forward untouched.
     async fn user_lock(

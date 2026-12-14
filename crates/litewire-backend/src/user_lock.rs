@@ -532,6 +532,10 @@ impl BackendConn for LockScopedConn {
         self.inner.describe_columns(sql).await
     }
 
+    async fn set_foreign_keys(&self, enabled: bool) -> Result<Option<bool>, BackendError> {
+        self.inner.set_foreign_keys(enabled).await
+    }
+
     async fn user_lock(&self, op: &UserLockOp) -> Result<UserLockReply, BackendError> {
         Ok(self.locks.apply(op).await)
     }

@@ -235,6 +235,11 @@ pub struct Session {
     /// the client-visible [`Session::in_transaction`] flag.
     in_managed_savepoint: bool,
 
+    /// True while a table rebuild has switched foreign-key enforcement off
+    /// (see [`Session::suspend_foreign_keys`]); the rebuild then re-checks
+    /// the rebuilt table's constraints itself before committing.
+    fks_suspended: bool,
+
     /// Whether the type-fidelity overlay tables have been created on this
     /// session's connection yet. Flipped true by the first
     /// [`Session::ensure_overlay`] so the idempotent DDL runs at most once
@@ -271,6 +276,7 @@ impl Session {
             user_locks_held: false,
             sql_mode: None,
             in_managed_savepoint: false,
+            fks_suspended: false,
             overlay_ready: false,
             dialect,
             cache,
@@ -482,13 +488,69 @@ impl Session {
             )));
         }
 
+        // A table rebuild drops and recreates the table, which with foreign
+        // keys enforced would cascade-delete (or be blocked by) the rows of any
+        // table that references it. SQLite's rebuild procedure therefore turns
+        // enforcement off first -- and that has to happen *here*, before any
+        // savepoint or transaction is opened around the rebuild, because
+        // `PRAGMA foreign_keys` is silently ignored once one is open. Inside the
+        // client's own transaction it cannot be changed at all.
+        let suspended_fks = if !self.in_transaction
+            && translated
+                .iter()
+                .any(|r| matches!(r, TranslateResult::RebuildTable(_)))
+        {
+            self.suspend_foreign_keys().await?
+        } else {
+            false
+        };
+        let outcome = self.run_results(&translated, params, count_sql).await;
+        if suspended_fks {
+            self.resume_foreign_keys().await;
+        }
+        outcome
+    }
+
+    /// Turn foreign-key enforcement off for the duration of a table rebuild.
+    ///
+    /// Returns `true` when enforcement *was on and has been switched off* (the
+    /// caller must then call [`Session::resume_foreign_keys`] on every exit
+    /// path), and `false` when there is nothing to undo -- the backend does not
+    /// enforce foreign keys (Turso) or it was already off.
+    async fn suspend_foreign_keys(&mut self) -> Result<bool, SessionError> {
+        let prior = self
+            .conn
+            .set_foreign_keys(false)
+            .await
+            .map_err(map_backend_err)?;
+        self.fks_suspended = prior == Some(true);
+        Ok(self.fks_suspended)
+    }
+
+    /// Restore the enforcement [`Session::suspend_foreign_keys`] switched off,
+    /// so it never leaks into the rest of the session (or a pooled handle).
+    async fn resume_foreign_keys(&mut self) {
+        self.fks_suspended = false;
+        if let Err(e) = self.conn.set_foreign_keys(true).await {
+            tracing::warn!(error = %e, "could not restore foreign-key enforcement after a table rebuild");
+        }
+    }
+
+    /// Execute already-translated statements: the overlay-atomic batch path or
+    /// the plain statement-by-statement path.
+    async fn run_results(
+        &mut self,
+        translated: &[TranslateResult],
+        params: &[Value],
+        count_sql: Option<String>,
+    ) -> Result<SessionResult, SessionError> {
         // A DDL statement and the type-fidelity overlay writes translated for
         // it must commit or roll back together, so the overlay can never end
         // up out of step with the schema. When the batch carries overlay
         // writes, run it inside a savepoint and return the DDL's result rather
         // than an overlay INSERT's affected-row count.
         if translated.iter().any(is_overlay_write_result) {
-            let last = self.run_batch_atomically(&translated, params).await?;
+            let last = self.run_batch_atomically(translated, params).await?;
             // Overlay batches are DDL; they never carry SQL_CALC_FOUND_ROWS.
             return Ok(last);
         }
@@ -967,14 +1029,37 @@ impl Session {
             .map_err(map_backend_err)?;
         for s in &stmts {
             if let Err(e) = self.conn.execute(s, &[]).await {
-                let _ = self.conn.execute(rollback, &[]).await;
-                if nested {
-                    let _ = self
-                        .conn
-                        .execute("RELEASE SAVEPOINT litewire_rebuild", &[])
-                        .await;
-                }
+                self.abort_rebuild(rollback, nested).await;
                 return Err(map_backend_err(e));
+            }
+        }
+        // Enforcement was off for the rebuild: re-check the rebuilt table's own
+        // foreign keys (as SQLite's rebuild procedure prescribes) so an
+        // `ADD CONSTRAINT` over orphaned rows still fails instead of landing.
+        if self.fks_suspended {
+            let quoted = plan.table.replace('"', "\"\"");
+            let violated = match self
+                .conn
+                .query(&format!("PRAGMA foreign_key_check(\"{quoted}\")"), &[])
+                .await
+            {
+                Ok(rs) => !rs.rows.is_empty(),
+                Err(e) => {
+                    self.abort_rebuild(rollback, nested).await;
+                    return Err(map_backend_err(e));
+                }
+            };
+            if violated {
+                self.abort_rebuild(rollback, nested).await;
+                let mapped = error_map::classify("FOREIGN KEY constraint failed");
+                return Err(SessionError::Db {
+                    code: mapped.code,
+                    sqlstate: mapped.sqlstate,
+                    message: format!(
+                        "Cannot rebuild table '{}': existing rows violate a foreign key constraint",
+                        plan.table
+                    ),
+                });
             }
         }
         self.conn
@@ -983,6 +1068,18 @@ impl Session {
             .map_err(map_backend_err)?;
         tracing::debug!(table = %plan.table, statements = stmts.len(), "ALTER TABLE: table rebuilt");
         Ok(SessionResult::Ok(self.ok(0, 0, false)))
+    }
+
+    /// Undo a failed rebuild: roll back, and release the savepoint when the
+    /// rebuild ran inside one.
+    async fn abort_rebuild(&self, rollback: &str, nested: bool) {
+        let _ = self.conn.execute(rollback, &[]).await;
+        if nested {
+            let _ = self
+                .conn
+                .execute("RELEASE SAVEPOINT litewire_rebuild", &[])
+                .await;
+        }
     }
 
     /// Execute a [`Prepared`] statement.

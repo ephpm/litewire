@@ -156,6 +156,30 @@ pub trait BackendConn: Send + Sync {
         Ok(results)
     }
 
+    /// Switch this connection's foreign-key enforcement on or off, returning
+    /// the enforcement state that was in effect **before** the call.
+    ///
+    /// This is a typed primitive rather than a `PRAGMA foreign_keys` sent
+    /// through [`BackendConn::execute`] because SQLite silently ignores that
+    /// pragma while a transaction (or savepoint) is open: the statement
+    /// "succeeds" and nothing changes. Implementations must therefore read the
+    /// state back and fail loudly if the requested value did not take effect.
+    /// Callers must call it *outside* any transaction, and restore the prior
+    /// value when done so enforcement never leaks into the rest of the session.
+    ///
+    /// `Ok(None)` means the backend does not enforce foreign keys (Turso) or
+    /// cannot toggle them (a remote stream); there is then nothing to restore.
+    /// The default implementation is that no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when enforcement could not be changed (typically
+    /// because a transaction is open).
+    async fn set_foreign_keys(&self, enabled: bool) -> Result<Option<bool>, BackendError> {
+        let _ = enabled;
+        Ok(None)
+    }
+
     /// Describe the columns a prepared SELECT would produce, *without*
     /// executing it. Used by wire frontends to answer `COM_STMT_PREPARE`
     /// (MySQL) / `Describe` (Postgres) without a `LIMIT 0` round trip
