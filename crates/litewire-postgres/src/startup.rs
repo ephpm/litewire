@@ -50,9 +50,6 @@ impl LiteWireParameters {
                 params.insert(g.name.to_string(), g.default.to_string());
             }
         }
-        // pgwire serialises dates as `YMD`; say so, or a driver parsing
-        // `DateStyle` would guess the wrong field order.
-        params.insert("DateStyle".to_string(), "ISO, YMD".to_string());
         debug_assert_eq!(
             params.get("server_version").map(String::as_str),
             Some(PG_SERVER_VERSION)

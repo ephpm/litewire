@@ -459,13 +459,117 @@ async fn pg_attribute_and_format_type() {
     // declared in Parse, as Npgsql and pgjdbc do.
     let stmt = client
         .prepare_typed(
-            "SELECT 1 FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0",
+            "SELECT attname, format_type(atttypid, atttypmod) AS t FROM pg_attribute \
+             WHERE attrelid = $1::regclass AND attnum > 0 ORDER BY attnum",
             &[tokio_postgres::types::Type::TEXT],
         )
         .await
         .unwrap();
-    let n = client.query(&stmt, &[&"books"]).await.unwrap().len();
-    assert_eq!(n, 4);
+    // Describe must report the columns even though the statement is
+    // parameterised (the probe binds NULL), else the driver sees none.
+    let described: Vec<&str> = stmt.columns().iter().map(|c| c.name()).collect();
+    assert_eq!(described, ["attname", "t"]);
+    let rows = client.query(&stmt, &[&"books"]).await.unwrap();
+    let got: Vec<(String, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    assert_eq!(
+        got,
+        vec![
+            ("id".to_string(), "bigint".to_string()),
+            ("author_id".to_string(), "bigint".to_string()),
+            ("title".to_string(), "character varying(255)".to_string()),
+            ("isbn".to_string(), "text".to_string()),
+        ]
+    );
+}
+
+/// A PostgreSQL cast must keep its value: SQLite picks a CAST's affinity from
+/// the type's name, and most PG names fall to NUMERIC.
+#[tokio::test]
+async fn casts_preserve_values() {
+    let (client, _server) = setup().await;
+    let text = |sql: &'static str| {
+        let client = &client;
+        async move {
+            client
+                .query_one(sql, &[])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+        }
+    };
+    assert_eq!(
+        text("SELECT '2024-01-01 10:00:00+00'::timestamptz").await,
+        "2024-01-01 10:00:00+00"
+    );
+    assert_eq!(
+        text("SELECT '2024-01-01 10:00:00'::timestamp").await,
+        "2024-01-01 10:00:00"
+    );
+    assert_eq!(
+        text("SELECT '550e8400-e29b-41d4-a716-446655440000'::uuid").await,
+        "550e8400-e29b-41d4-a716-446655440000"
+    );
+    assert_eq!(text("SELECT '{\"a\":1}'::jsonb").await, "{\"a\":1}");
+    assert_eq!(text("SELECT '2024-01-01'::date").await, "2024-01-01");
+    assert_eq!(text("SELECT CAST('x' AS varchar(5))").await, "x");
+    let one = |sql: &'static str| {
+        let client = &client;
+        async move {
+            client
+                .query_one(sql, &[])
+                .await
+                .unwrap()
+                .get::<_, Option<i64>>(0)
+        }
+    };
+    for (sql, want) in [
+        ("SELECT 'true'::boolean", Some(1)),
+        ("SELECT 't'::bool", Some(1)),
+        ("SELECT 'on'::boolean", Some(1)),
+        ("SELECT 'false'::boolean", Some(0)),
+        ("SELECT 'f'::bool", Some(0)),
+        ("SELECT '42'::int4", Some(42)),
+    ] {
+        assert_eq!(one(sql).await, want, "{sql}");
+    }
+    // Not a boolean literal: NULL, as PostgreSQL would reject it rather than guess.
+    assert_eq!(
+        simple_rows(&client, "SELECT 'maybe'::boolean").await,
+        vec![vec![None]]
+    );
+    let blob: Vec<u8> = client
+        .query_one("SELECT 'abc'::bytea", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(blob, b"abc");
+    // No SQLite equivalent: an error, not a silently converted value.
+    assert!(
+        client
+            .query_one("SELECT '(1,2)'::point", &[])
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn prepared_but_unexecuted_set_has_no_effect() {
+    let (client, _server) = setup().await;
+    let _stmt = client
+        .prepare("SET application_name = 'prepared-only'")
+        .await
+        .unwrap();
+    assert_eq!(show(&client, "SHOW application_name").await, "");
+    client
+        .execute("SET application_name = 'run'", &[])
+        .await
+        .unwrap();
+    assert_eq!(show(&client, "SHOW application_name").await, "run");
+    client.batch_execute("DISCARD TEMP").await.unwrap();
+    assert_eq!(show(&client, "SHOW application_name").await, "run");
+    client.batch_execute("DISCARD ALL").await.unwrap();
+    assert_eq!(show(&client, "SHOW application_name").await, "");
+    assert_eq!(show(&client, "SHOW DateStyle").await, "ISO, MDY");
 }
 
 #[tokio::test]

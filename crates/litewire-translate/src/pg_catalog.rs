@@ -1270,14 +1270,91 @@ impl VisitorMut for Pass {
                 return ControlFlow::Break(());
             }
         }
-        // `x::type` -> `CAST(x AS type)`: SQLite has no `::`.
-        if let Expr::Cast { kind, .. } = expr
-            && *kind == CastKind::DoubleColon
-        {
-            *kind = CastKind::Cast;
+        // `x::type` -> `CAST(x AS type)`: SQLite has no `::`, and a CAST's
+        // result is decided by the *name* of the target type.
+        if let Err(e) = fix_cast(expr) {
+            self.error = Some(e);
+            return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
     }
+}
+
+/// The text of a SQLite `CAST` target that gives a sane affinity: it contains
+/// one of SQLite's affinity keywords (`INT`, `CHAR`, `CLOB`, `TEXT`, `BLOB`,
+/// `REAL`, `FLOA`, `DOUB`).
+fn has_affinity_keyword(dt: &DataType) -> bool {
+    let s = dt.to_string().to_ascii_uppercase();
+    [
+        "INT", "CHAR", "CLOB", "TEXT", "BLOB", "REAL", "FLOA", "DOUB",
+    ]
+    .iter()
+    .any(|k| s.contains(k))
+}
+
+/// Make a PostgreSQL cast mean what it says in SQLite.
+///
+/// SQLite picks a `CAST` target's affinity from substrings of its *name*, so
+/// `CAST(x AS TIMESTAMPTZ)` is `NUMERIC` and turns `'2024-01-01 ...'` into
+/// `2024`, `'true'::boolean` into `0`, a uuid into `inf`. So the target is
+/// collapsed to its storage affinity first (dates/times, `json[b]`, `uuid`,
+/// `interval` -> `TEXT`; `bytea` -> `BLOB`; `numeric` -> `REAL`), a boolean
+/// target becomes a `CASE` over PostgreSQL's boolean literals, and a target
+/// with no sane mapping is an error rather than a silently wrong value.
+/// `x::date` is left to the `date()` rewrite in `common`.
+fn fix_cast(expr: &mut Expr) -> Result<(), TranslateError> {
+    let Expr::Cast {
+        kind,
+        expr: inner,
+        data_type,
+        ..
+    } = expr
+    else {
+        return Ok(());
+    };
+    if !matches!(*kind, CastKind::DoubleColon | CastKind::Cast) {
+        return Ok(());
+    }
+    let custom = match data_type {
+        DataType::Custom(name, _) => name.to_string().to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    if matches!(data_type, DataType::Boolean | DataType::Bool)
+        || matches!(custom.as_str(), "bool" | "boolean")
+    {
+        let tpl = "CASE lower(trim(CAST(__a AS TEXT))) \
+                   WHEN 't' THEN 1 WHEN 'true' THEN 1 WHEN 'on' THEN 1 WHEN 'yes' THEN 1 \
+                   WHEN 'y' THEN 1 WHEN '1' THEN 1 \
+                   WHEN 'f' THEN 0 WHEN 'false' THEN 0 WHEN 'off' THEN 0 WHEN 'no' THEN 0 \
+                   WHEN 'n' THEN 0 WHEN '0' THEN 0 ELSE NULL END";
+        *expr = from_template(tpl, &[("__a", inner)])?;
+        return Ok(());
+    }
+    if *data_type == DataType::Date {
+        *kind = CastKind::Cast;
+        return Ok(());
+    }
+    let target = match custom.as_str() {
+        "timestamptz" | "timetz" | "timestamp" | "time" | "interval" | "jsonb" | "json"
+        | "uuid" | "xml" | "inet" | "cidr" | "macaddr" | "citext" => Some(DataType::Text),
+        "bytea" => Some(DataType::Blob(None)),
+        "numeric" | "decimal" | "money" | "float4" | "float8" => Some(DataType::Real),
+        "int2" | "int4" | "int8" | "oid" => Some(DataType::Integer(None)),
+        _ => None,
+    };
+    let collapsed = match target {
+        Some(t) => t,
+        None => crate::postgres::collapse_data_type(data_type),
+    };
+    if matches!(collapsed, DataType::Custom(..)) || !has_affinity_keyword(&collapsed) {
+        return Err(TranslateError::Unsupported(format!(
+            "cast to {data_type} has no SQLite equivalent (a CAST to it would silently \
+             convert to a number)"
+        )));
+    }
+    *data_type = collapsed;
+    *kind = CastKind::Cast;
+    Ok(())
 }
 
 /// `left = ANY(ARRAY[..])` as `left IN (..)` (negated for `<> ALL`).
@@ -1490,6 +1567,65 @@ mod tests {
             "SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = ANY (current_schemas(false))",
         );
         assert!(s.contains("IN ('public')"), "{s}");
+    }
+
+    /// SQLite chooses a CAST's affinity from its target's *name*; every PG
+    /// target must therefore be rewritten to one that keeps the value.
+    #[test]
+    fn casts_never_use_a_numeric_affinity_name() {
+        for (src, expect) in [
+            ("'2024-01-01 10:00:00+00'::timestamptz", "AS TEXT)"),
+            ("'2024-01-01 10:00:00'::timestamp", "AS TEXT)"),
+            ("'10:00'::time", "AS TEXT)"),
+            ("'1 day'::interval", "AS TEXT)"),
+            ("'550e8400-e29b-41d4-a716-446655440000'::uuid", "AS TEXT)"),
+            ("'{\"a\":1}'::jsonb", "AS TEXT)"),
+            ("'{\"a\":1}'::json", "AS TEXT)"),
+            ("'x'::bytea", "AS BLOB)"),
+            ("'1.5'::numeric(10,2)", "AS REAL)"),
+            ("'7'::int4", "AS INT4)"),
+            ("CAST('2024-01-01 10:00:00+00' AS timestamptz)", "AS TEXT)"),
+            ("'2024-01-01'::date", "date("),
+            ("'a'::varchar(10)", "AS TEXT)"),
+        ] {
+            let s = sql(&format!("SELECT {src}"));
+            assert!(s.contains(expect), "{src}: {s}");
+            assert!(!s.contains("::"), "{src}: {s}");
+            for bad in [
+                "TIMESTAMPTZ",
+                "UUID",
+                "JSONB",
+                "BOOLEAN",
+                "BYTEA",
+                "INTERVAL",
+            ] {
+                assert!(
+                    !s.to_ascii_uppercase().contains(&format!("AS {bad}")),
+                    "{src}: {s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn boolean_casts_read_postgres_boolean_literals() {
+        for src in [
+            "'true'::boolean",
+            "'t'::bool",
+            "$1::boolean",
+            "CAST('on' AS BOOLEAN)",
+        ] {
+            let s = sql(&format!("SELECT {src}"));
+            assert!(s.contains("WHEN 'true' THEN 1"), "{src}: {s}");
+            assert!(s.contains("WHEN 'false' THEN 0"), "{src}: {s}");
+            assert!(!s.to_ascii_uppercase().contains("AS BOOL"), "{src}: {s}");
+        }
+    }
+
+    #[test]
+    fn cast_to_an_unmappable_type_is_an_error_not_a_wrong_value() {
+        let err = translate("SELECT '1'::point", Dialect::PostgreSQL).unwrap_err();
+        assert!(err.to_string().contains("point"), "{err}");
     }
 
     #[test]

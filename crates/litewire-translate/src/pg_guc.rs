@@ -394,7 +394,12 @@ pub fn parse(sql: &str) -> Option<GucStatement> {
                 None
             }
         }
-        "DISCARD" => Some(GucStatement::ResetAll),
+        // Only `DISCARD ALL` resets parameters; `DISCARD TEMP|PLANS|SEQUENCES`
+        // touch nothing this layer tracks.
+        "DISCARD" if w.len() == 2 && w[1].eq_ignore_ascii_case("ALL") => {
+            Some(GucStatement::ResetAll)
+        }
+        "DISCARD" => Some(GucStatement::Ignored),
         "DEALLOCATE" => Some(GucStatement::Ignored),
         "SHOW" => parse_show(&w),
         _ => None,
@@ -615,6 +620,8 @@ mod tests {
         assert_eq!(parse("RESET ROLE"), Some(GucStatement::Ignored));
         assert_eq!(parse("RESET ALL"), Some(GucStatement::ResetAll));
         assert_eq!(parse("DISCARD ALL"), Some(GucStatement::ResetAll));
+        assert_eq!(parse("DISCARD TEMP"), Some(GucStatement::Ignored));
+        assert_eq!(parse("DISCARD PLANS"), Some(GucStatement::Ignored));
         // Custom dotted settings are accepted.
         assert_eq!(
             parse("SET myapp.user_id = '7'"),

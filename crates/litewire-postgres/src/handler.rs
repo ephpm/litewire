@@ -77,19 +77,26 @@ impl PostgresHandler {
     /// Handle `query` if it is a PostgreSQL parameter statement (`SET <guc>`,
     /// `RESET`, `SHOW <guc>`): `SET` is recorded on the session and answered
     /// with `SET`; `SHOW` becomes the one-row `SELECT` that reads the record.
-    /// `None` for any other statement.
-    async fn guc_statement(&self, query: &str) -> Option<GucEffect> {
+    /// `None` for any other statement. With `apply` false (Parse/Describe) the
+    /// statement is only classified, so one that is never executed has no
+    /// effect.
+    async fn guc_statement(&self, query: &str, apply: bool) -> Option<GucEffect> {
         // Cheap reject: every parameter statement starts with one of these.
         let head = query.trim_start().get(..4)?.to_ascii_uppercase();
         if !matches!(head.as_str(), "SET " | "SHOW" | "RESE" | "DISC" | "DEAL") {
             return None;
         }
-        self.session.lock().await.apply_guc(query)
+        let mut session = self.session.lock().await;
+        if apply {
+            session.apply_guc(query)
+        } else {
+            session.peek_guc(query)
+        }
     }
 
     /// Translate SQL from PostgreSQL dialect to SQLite and classify it.
     async fn translate_sql(&self, query: &str) -> Result<(String, StatementKind), String> {
-        match self.guc_statement(query).await {
+        match self.guc_statement(query, false).await {
             Some(GucEffect::Applied) => return Ok((String::new(), StatementKind::Other)),
             Some(GucEffect::Show(select)) => return Ok((select, StatementKind::Query)),
             None => {}
@@ -322,7 +329,12 @@ impl PostgresHandler {
             if needs_overlay && session.ensure_overlay().await.is_err() {
                 return Ok(vec![]);
             }
-            session.conn.query(&probe, &[]).await
+            // The statement may carry `?n` placeholders (a bound `$1`); the
+            // probe only wants the result shape, so bind NULL to each, or the
+            // backend rejects the unbound statement and Describe returns no
+            // columns at all.
+            let nulls = vec![Value::Null; placeholder_count(&probe)];
+            session.conn.query(&probe, &nulls).await
         };
         match probe_result {
             Ok(rs) => Ok(rs
@@ -342,6 +354,39 @@ impl PostgresHandler {
             Err(_) => Ok(vec![]),
         }
     }
+}
+
+/// How many parameters `sql` takes: the highest `?N` index, or the number of
+/// bare `?`, outside string literals and quoted identifiers.
+fn placeholder_count(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let (mut max_n, mut bare, mut i) = (0usize, 0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+            }
+            b'?' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    max_n = max_n.max(sql[start..j].parse().unwrap_or(0));
+                } else {
+                    bare += 1;
+                }
+                i = j.max(i + 1) - 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    max_n.max(bare)
 }
 
 /// Does `sql` read an emulated `pg_catalog` relation (see
@@ -559,7 +604,7 @@ impl SimpleQueryHandler for PostgresHandler {
             litewire_translate::pg_guc::split_mixed_batch(query).unwrap_or_else(|| vec![query]);
 
         for part in parts {
-            match self.guc_statement(part).await {
+            match self.guc_statement(part, true).await {
                 Some(GucEffect::Applied) => {
                     responses.push(Response::Execution(Tag::new("SET")));
                     continue;
@@ -648,6 +693,8 @@ impl ExtendedQueryHandler for PostgresHandler {
         let query = &portal.statement.statement;
         debug!(sql = %query, "PG extended query execute");
 
+        // Execute is where a `SET` takes effect (Parse/Describe only classify).
+        let _ = self.guc_statement(query, true).await;
         let (sqlite_sql, _kind) = self.translate_sql(query).await.map_err(|e| pg_error(&e))?;
 
         if sqlite_sql.is_empty() {

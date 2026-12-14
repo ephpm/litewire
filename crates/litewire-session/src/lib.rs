@@ -594,27 +594,38 @@ impl Session {
     /// Wire frontends that execute through [`Session::conn`] rather than
     /// [`Session::query`] call this directly before translating.
     pub fn apply_guc(&mut self, sql: &str) -> Option<GucEffect> {
-        match pg_guc::parse(sql)? {
-            GucStatement::Set { name, value } => {
-                match value {
-                    Some(v) => {
-                        self.gucs.insert(name, v);
-                    }
-                    None => {
-                        self.gucs.remove(&name);
-                    }
+        let stmt = pg_guc::parse(sql)?;
+        let effect = self.guc_effect(&stmt)?;
+        match stmt {
+            GucStatement::Set { name, value } => match value {
+                Some(v) => {
+                    self.gucs.insert(name, v);
                 }
-                Some(GucEffect::Applied)
-            }
-            GucStatement::ResetAll => {
-                self.gucs.clear();
-                Some(GucEffect::Applied)
-            }
-            GucStatement::Ignored => Some(GucEffect::Applied),
+                None => {
+                    self.gucs.remove(&name);
+                }
+            },
+            GucStatement::ResetAll => self.gucs.clear(),
+            GucStatement::Ignored | GucStatement::Show { .. } => {}
+        }
+        Some(effect)
+    }
+
+    /// What [`Session::apply_guc`] would answer for `sql`, without changing the
+    /// session. A wire frontend classifies at Parse/Describe time with this, so
+    /// a prepared-but-never-executed `SET` does not take effect.
+    #[must_use]
+    pub fn peek_guc(&self, sql: &str) -> Option<GucEffect> {
+        self.guc_effect(&pg_guc::parse(sql)?)
+    }
+
+    fn guc_effect(&self, stmt: &GucStatement) -> Option<GucEffect> {
+        match stmt {
             GucStatement::Show { name } => {
-                let recorded = self.gucs.get(&name).map(String::as_str);
-                pg_guc::show_sql(&name, recorded).map(GucEffect::Show)
+                let recorded = self.gucs.get(name).map(String::as_str);
+                pg_guc::show_sql(name, recorded).map(GucEffect::Show)
             }
+            _ => Some(GucEffect::Applied),
         }
     }
 
