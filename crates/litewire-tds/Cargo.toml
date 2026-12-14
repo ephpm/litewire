@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 litewire-backend = { workspace = true }
+litewire-session = { workspace = true }
 litewire-translate = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }

@@ -253,7 +253,7 @@ impl MetadataQuery {
                 format!("SELECT {}", cols.join(", "))
             }
             Self::PgCatalogTables => {
-                "SELECT name AS tablename, 'main' AS schemaname FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name".into()
+                "SELECT name AS tablename, 'main' AS schemaname FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_litewire\\_%' ESCAPE '\\' ORDER BY name".into()
             }
             Self::PgCatalogColumns { table } => {
                 format!(
@@ -265,7 +265,7 @@ impl MetadataQuery {
                 )
             }
             Self::SysTables => {
-                "SELECT name, 'U' AS type FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name".into()
+                "SELECT name, 'U' AS type FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_litewire\\_%' ESCAPE '\\' ORDER BY name".into()
             }
             Self::SysColumns { table } => {
                 format!(

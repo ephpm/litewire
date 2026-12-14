@@ -20,7 +20,8 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 use tracing::{debug, warn};
 
-use litewire_backend::{BackendConn, BackendError, SharedBackend, Value};
+use litewire_backend::{BackendError, SharedBackend, Value};
+use litewire_session::{Session, SessionError};
 use litewire_translate::{self, Dialect, StatementKind, TranslateCache, TranslateResult, classify};
 
 use crate::error_map;
@@ -28,10 +29,22 @@ use crate::types::sqlite_to_pg_type;
 
 /// Handler for a single PostgreSQL client connection.
 ///
-/// Owns a per-session [`BackendConn`] so `BEGIN`/`COMMIT`/`ROLLBACK` are
-/// isolated from other pgwire clients. See the `BackendConn` docs.
+/// Owns a per-session [`Session`] (over one `BackendConn`) so `BEGIN`/`COMMIT`/
+/// `ROLLBACK` are isolated from other pgwire clients and the type-fidelity
+/// overlay is bootstrapped on the connection. The pgwire handler traits are
+/// `&self`, while [`Session`]'s overlay/state path is `&mut self`, so the
+/// session lives behind a `Mutex`; one client issues one statement at a time,
+/// so the lock is never contended.
+///
+/// Wire-specific execution (result-set field inference, PostgreSQL SQLSTATE
+/// mapping via [`crate::error_map`]) still runs against the session's
+/// [`Session::conn`] escape hatch rather than [`Session::run_translated`],
+/// whose error mapping is MySQL-shaped. Migrating the execution itself onto the
+/// session (for `SET`/`SHOW` GUC handling and transaction-state tracking)
+/// depends on per-dialect error mapping and is tracked as PostgreSQL
+/// translation-layer work.
 pub struct PostgresHandler {
-    conn: Box<dyn BackendConn>,
+    session: tokio::sync::Mutex<Session>,
     query_parser: Arc<NoopQueryParser>,
     translate_cache: Arc<TranslateCache>,
     /// Log the inbound statement with the parser error on a translation
@@ -52,8 +65,9 @@ impl PostgresHandler {
         log_failed_sql: bool,
     ) -> Result<Self, BackendError> {
         let conn = backend.connect().await?;
+        let session = Session::with_cache(conn, Dialect::PostgreSQL, translate_cache.clone());
         Ok(Self {
-            conn,
+            session: tokio::sync::Mutex::new(session),
             query_parser: Arc::new(NoopQueryParser::new()),
             translate_cache,
             log_failed_sql,
@@ -106,11 +120,20 @@ impl PostgresHandler {
         params: &[Value],
         format: &Format,
     ) -> PgWireResult<Response<'a>> {
-        let rs = self
-            .conn
-            .query(sql, params)
-            .await
-            .map_err(|e| pg_backend_error(&e))?;
+        let rs = {
+            let mut session = self.session.lock().await;
+            // Create the overlay tables only when this read actually joins them
+            // (a catalog view); an ordinary SELECT never writes to the backend
+            // here. See [`litewire_translate::overlay::references_overlay`].
+            if litewire_translate::overlay::references_overlay(sql) {
+                session.ensure_overlay().await.map_err(pg_session_error)?;
+            }
+            session
+                .conn
+                .query(sql, params)
+                .await
+                .map_err(|e| pg_backend_error(&e))?
+        };
 
         // Build field info, inferring types from declared type first,
         // then falling back to the first row's actual values for expressions
@@ -167,12 +190,23 @@ impl PostgresHandler {
         // Transaction commands need special Response variants, handle before
         // the generic execute path to avoid double-execution.
         if *kind == StatementKind::Transaction {
-            self.conn
-                .execute(sql, params)
-                .await
-                .map_err(|e| pg_backend_error(&e))?;
-
             let upper = sql.trim().to_ascii_uppercase();
+            {
+                let mut session = self.session.lock().await;
+                session
+                    .conn
+                    .execute(sql, params)
+                    .await
+                    .map_err(|e| pg_backend_error(&e))?;
+                // Keep the session's own transaction flag in step with the
+                // statement it just ran (only after the backend accepted it).
+                if upper.starts_with("BEGIN") || upper.starts_with("START") {
+                    session.in_transaction = true;
+                } else if upper.starts_with("COMMIT") || upper.starts_with("ROLLBACK") {
+                    session.in_transaction = false;
+                }
+            }
+
             if upper.starts_with("BEGIN") || upper.starts_with("START") {
                 return Ok(Response::TransactionStart(Tag::new("BEGIN")));
             }
@@ -185,11 +219,14 @@ impl PostgresHandler {
             return Ok(Response::Execution(Tag::new("OK")));
         }
 
-        let result = self
-            .conn
-            .execute(sql, params)
-            .await
-            .map_err(|e| pg_backend_error(&e))?;
+        let result = {
+            let session = self.session.lock().await;
+            session
+                .conn
+                .execute(sql, params)
+                .await
+                .map_err(|e| pg_backend_error(&e))?
+        };
 
         let tag_name = match kind {
             StatementKind::Mutation => {
@@ -235,9 +272,16 @@ impl PostgresHandler {
     /// expression columns like `SELECT 1 + 2`), fall back to a `LIMIT 1`
     /// probe so we can infer from an actual value.
     async fn probe_columns(&self, sql: &str, format: &Format) -> PgWireResult<Vec<FieldInfo>> {
-        let cols = match self.conn.describe_columns(sql).await {
-            Ok(c) => c,
-            Err(_) => return Ok(vec![]),
+        let needs_overlay = litewire_translate::overlay::references_overlay(sql);
+        let cols = {
+            let mut session = self.session.lock().await;
+            if needs_overlay && session.ensure_overlay().await.is_err() {
+                return Ok(vec![]);
+            }
+            match session.conn.describe_columns(sql).await {
+                Ok(c) => c,
+                Err(_) => return Ok(vec![]),
+            }
         };
 
         let has_untyped = cols.iter().any(|c| c.decltype.is_none());
@@ -259,7 +303,14 @@ impl PostgresHandler {
 
         // At least one expression column; probe for a real row to infer.
         let probe = format!("{sql} LIMIT 1");
-        match self.conn.query(&probe, &[]).await {
+        let probe_result = {
+            let mut session = self.session.lock().await;
+            if needs_overlay && session.ensure_overlay().await.is_err() {
+                return Ok(vec![]);
+            }
+            session.conn.query(&probe, &[]).await
+        };
+        match probe_result {
             Ok(rs) => Ok(rs
                 .columns
                 .iter()
@@ -408,6 +459,24 @@ fn pg_error(msg: &str) -> PgWireError {
         "XX000".to_owned(),
         msg.to_owned(),
     )))
+}
+
+/// Build a PgWireError from a [`SessionError`]. Used only for the overlay
+/// bootstrap (`ensure_overlay`), whose failure is an internal backend DDL
+/// error; the SQLSTATE triple a `SessionError::Db` carries is MySQL-shaped, so
+/// the message is re-classified through the PostgreSQL [`crate::error_map`].
+fn pg_session_error(err: SessionError) -> PgWireError {
+    match err {
+        SessionError::Db { message, .. } => {
+            let mapped = error_map::classify(&message);
+            PgWireError::UserError(Box::new(ErrorInfo::new(
+                "ERROR".to_owned(),
+                mapped.sqlstate.to_owned(),
+                mapped.message,
+            )))
+        }
+        other => pg_error(&other.to_string()),
+    }
 }
 
 /// Build a PgWireError from a litewire-backend error, classifying it into a

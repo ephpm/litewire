@@ -1978,6 +1978,7 @@ dependencies = [
  "bytes",
  "futures",
  "litewire-backend",
+ "litewire-session",
  "litewire-translate",
  "pgwire",
  "thiserror 2.0.18",
@@ -2003,6 +2004,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "litewire-backend",
+ "litewire-session",
  "litewire-translate",
  "thiserror 2.0.18",
  "tokio",

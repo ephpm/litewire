@@ -451,14 +451,13 @@ async fn column_default(backend: SharedBackend) {
     assert_eq!(defaults["qty"].as_deref(), Some("0"));
 }
 
-/// litewire collapses every column type to a SQLite storage affinity, so the
-/// catalog reports `bigint` / `double` / `longtext` / `longblob` rather than
-/// the declared MySQL type — width, decimal precision, `unsigned` and
-/// enum/set members do not survive CREATE TABLE. The one carve-out is MySQL's
-/// boolean idiom `tinyint(1)` / `BOOL` / `BOOLEAN`, kept as `tinyint(1)` so
-/// ORMs can cast the column to bool. This pins both: the carve-out works, and
-/// the integer-PK `AUTO_INCREMENT` (SQLite rowid alias, needs the PK column to
-/// stay exactly `INTEGER`) is unaffected by it.
+/// With type fidelity, the catalog reports the declared MySQL type: a
+/// `decimal(10,2)` reflects as `decimal`, a `varchar(190)` as `varchar`, and
+/// the boolean idiom `tinyint(1)` / `BOOL` / `BOOLEAN` as `tinyint(1)`.
+/// Integers still collapse to `bigint` (integer-width fidelity is deferred to
+/// keep an integer PK a SQLite rowid alias). This pins that, the boolean
+/// carve-out, and that the integer-PK `AUTO_INCREMENT` rowid alias (the PK
+/// column stays exactly `INTEGER`) is unaffected.
 async fn column_type_fidelity(backend: SharedBackend) {
     let mut c = serve(backend).await;
     c.query_drop(
@@ -500,14 +499,33 @@ async fn column_type_fidelity(backend: SharedBackend) {
     // the boolean carve-out: `tinyint(1)` and `BOOL`/`BOOLEAN` report as such.
     assert_eq!(got["active"], ("tinyint".into(), "tinyint(1)".into()));
     assert_eq!(got["is_admin"], ("tinyint".into(), "tinyint(1)".into()));
-    // everything else still collapses to the affinity's MySQL type. `int(1)`
-    // is NOT the boolean idiom (only `tinyint(1)` is) — it stays bigint.
+    // Integers still collapse to `bigint` (an integer PK must stay a SQLite
+    // rowid alias; integer-width fidelity is deferred). `int(1)` is NOT the
+    // boolean idiom (only `tinyint(1)` is) — it stays bigint.
     assert_eq!(got["width"], ("bigint".into(), "bigint".into()));
     assert_eq!(got["id"], ("bigint".into(), "bigint".into()));
     assert_eq!(got["qty"], ("bigint".into(), "bigint".into()));
     assert_eq!(got["big"], ("bigint".into(), "bigint".into()));
-    assert_eq!(got["price"], ("double".into(), "double".into()));
-    assert_eq!(got["name"], ("longtext".into(), "longtext".into()));
+    // Type fidelity: decimal precision and varchar length now survive. The
+    // bare DATA_TYPE is asserted exactly; COLUMN_TYPE only by prefix, since the
+    // Turso backend may normalise away the width while rusqlite keeps it.
+    assert_eq!(
+        got["price"].0.as_str(),
+        "decimal",
+        "price: {:?}",
+        got["price"]
+    );
+    assert!(
+        got["price"].1.starts_with("decimal"),
+        "price COLUMN_TYPE: {:?}",
+        got["price"]
+    );
+    assert_eq!(got["name"].0.as_str(), "varchar", "name: {:?}", got["name"]);
+    assert!(
+        got["name"].1.starts_with("varchar"),
+        "name COLUMN_TYPE: {:?}",
+        got["name"]
+    );
 
     // SHOW COLUMNS reads the same path.
     let rows: Vec<Row> = c

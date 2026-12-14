@@ -13,8 +13,10 @@ pub mod found_rows;
 pub mod metadata;
 pub mod mysql;
 pub(crate) mod mysql_compat;
+pub mod overlay;
 pub mod postgres;
 pub mod tds;
+pub mod types;
 pub mod user_locks;
 
 pub use cache::TranslateCache;
@@ -264,6 +266,17 @@ pub fn translate(sql: &str, dialect: Dialect) -> Result<Vec<TranslateResult>, Tr
         } else {
             Vec::new()
         };
+        // Type-fidelity overlay maintenance (design §5.2/§6.2), read from the
+        // statement *before* it is rewritten (declared types and column
+        // options are still intact). These run as part of the same
+        // multi-statement batch as the DDL, immediately after it, so the DDL
+        // stays `results[0]` (the batch's primary result). Wired for the MySQL
+        // wire and the faithful policy only.
+        let overlay_ops = if dialect == Dialect::MySQL && crate::types::faithful_capture() {
+            overlay::maintenance(&stmt)
+        } else {
+            Vec::new()
+        };
         let rewritten = rewrite_statement(stmt, dialect)?;
         if dialect == Dialect::MySQL {
             // Inline/`ALTER TABLE ... ADD` keys expand to named CREATE INDEX
@@ -281,6 +294,9 @@ pub fn translate(sql: &str, dialect: Dialect) -> Result<Vec<TranslateResult>, Tr
                         results.push(TranslateResult::RebuildTable(plan));
                     }
                 }
+            }
+            for sql in overlay_ops {
+                results.push(TranslateResult::Sql(sql));
             }
         } else {
             let sqlite_sql = emit::emit_statement(&rewritten);
@@ -317,7 +333,7 @@ fn is_mysql_ddl(sql: &str) -> bool {
 /// prefix length on a column — which is backtick-quoted when the name is the
 /// reserved word `tinyint`, so its preceding token is not the bare keyword —
 /// are all still stripped.
-fn strip_numeric_paren_groups(sql: &str) -> String {
+pub(crate) fn strip_numeric_paren_groups(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(sql.len());
     let mut i = 0;
@@ -336,11 +352,44 @@ fn strip_numeric_paren_groups(sql: &str) -> String {
             if j > i + 1 && j < bytes.len() && bytes[j] == b')' {
                 let keep_tinyint_one =
                     j == i + 2 && bytes[i + 1] == b'1' && trailing_token_is(&out, b"tinyint");
-                if !keep_tinyint_one {
+                // A width following a string/binary type keyword is a real
+                // type length — `char(36)`, `varchar(255)`, `binary(16)` —
+                // that type fidelity must preserve into the stored schema;
+                // before this it was stripped like a display width, which is
+                // why those lengths never survived CREATE (design §6.1). The
+                // single-argument precision of a `decimal(10)` and the
+                // fractional-seconds precision of a `datetime(6)` /
+                // `timestamp(6)` / `time(3)` are the same kind of real detail —
+                // `faithful_mysql` renders them, but only if the width reaches
+                // sqlparser, so they must survive the strip too. (`decimal(p,s)`
+                // already survives: a comma stops the single-integer scan above,
+                // so its group is never a strip candidate.) Only `tinyint(1)` is
+                // kept among integers (the boolean idiom); every other display
+                // width and index-prefix length is still stripped, since
+                // sqlparser 0.57 cannot parse the latter.
+                let keep_type_width = trailing_token_is_any(
+                    &out,
+                    &[
+                        b"char",
+                        b"varchar",
+                        b"character",
+                        b"nchar",
+                        b"nvarchar",
+                        b"binary",
+                        b"varbinary",
+                        b"decimal",
+                        b"numeric",
+                        b"dec",
+                        b"datetime",
+                        b"timestamp",
+                        b"time",
+                    ],
+                );
+                if !keep_tinyint_one && !keep_type_width {
                     i = j + 1; // skip the whole (NNN) group
                     continue;
                 }
-                // else fall through: emit `(`, then `1` and `)` normally.
+                // else fall through: emit the group's bytes verbatim.
             }
         }
         out.push(bytes[i]);
@@ -373,6 +422,11 @@ fn trailing_token_is(out: &[u8], kw: &[u8]) -> bool {
     out[start..end].eq_ignore_ascii_case(kw)
 }
 
+/// [`trailing_token_is`] against any of several keywords.
+fn trailing_token_is_any(out: &[u8], kws: &[&[u8]]) -> bool {
+    kws.iter().any(|kw| trailing_token_is(out, kw))
+}
+
 /// If a quoted string or identifier starts at `bytes[i]`, the index just
 /// past its closing quote (or the end of input when unterminated).
 ///
@@ -380,7 +434,7 @@ fn trailing_token_is(out: &[u8], kw: &[u8]) -> bool {
 /// does not end at the escaped quote) and doubled quotes (`'it''s'`, which
 /// simply reads as two adjacent spans). Backtick identifiers have no
 /// backslash escapes.
-fn quoted_span_end(bytes: &[u8], i: usize) -> Option<usize> {
+pub(crate) fn quoted_span_end(bytes: &[u8], i: usize) -> Option<usize> {
     let q = *bytes.get(i)?;
     if !matches!(q, b'\'' | b'"' | b'`') {
         return None;
@@ -406,7 +460,7 @@ fn quoted_span_end(bytes: &[u8], i: usize) -> Option<usize> {
 /// These pre-passes used to push each byte as a `char`, which re-encoded
 /// every byte of a multi-byte character separately: `'café'` in a DDL
 /// default or comment came out as `'cafÃ©'`.
-fn bytes_to_string(out: Vec<u8>) -> String {
+pub(crate) fn bytes_to_string(out: Vec<u8>) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
@@ -851,10 +905,15 @@ mod tests {
 
     #[test]
     fn strip_numeric_paren_groups_rules() {
-        // display widths and index prefix lengths are stripped ...
+        // integer display widths and index prefix lengths are stripped, but a
+        // string/binary type length is a real length type fidelity keeps.
         assert_eq!(
             strip_numeric_paren_groups("CREATE TABLE t (a BIGINT(20), b VARCHAR(191))"),
-            "CREATE TABLE t (a BIGINT, b VARCHAR)"
+            "CREATE TABLE t (a BIGINT, b VARCHAR(191))"
+        );
+        assert_eq!(
+            strip_numeric_paren_groups("CREATE TABLE t (id CHAR(36), raw BINARY(16))"),
+            "CREATE TABLE t (id CHAR(36), raw BINARY(16))"
         );
         assert_eq!(
             strip_numeric_paren_groups("CREATE INDEX i ON t (meta_key(191))"),

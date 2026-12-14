@@ -679,6 +679,17 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for LiteWireHandler {
         // backend's `describe_columns`, which on the rusqlite backend
         // reads column metadata off the prepared statement without
         // executing it (was: `SELECT ... LIMIT 0` round trip).
+        // A server-prepared catalog query (e.g. `information_schema.columns`)
+        // joins the type-fidelity overlay; create it first so `describe_columns`
+        // can parse it on a fresh database. Gated so an ordinary prepared
+        // SELECT writes nothing (see the Postgres frontend and
+        // `Session::run_translated` for the same gate).
+        if prepared.kind == StatementKind::Query
+            && litewire_translate::overlay::references_overlay(&prepared.sqlite_sql)
+        {
+            let _ = session.ensure_overlay().await;
+        }
+
         let columns = if prepared.kind == StatementKind::Query && !prepared.sqlite_sql.is_empty() {
             match session.conn.describe_columns(&prepared.sqlite_sql).await {
                 Ok(cols) => cols

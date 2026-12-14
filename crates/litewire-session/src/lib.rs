@@ -228,6 +228,19 @@ pub struct Session {
     /// Recorded, not enforced: see [`litewire_translate::metadata::DEFAULT_SQL_MODE`].
     sql_mode: Option<String>,
 
+    /// True while [`Session::run_batch_atomically`] holds the `litewire_ddl`
+    /// savepoint around a DDL and its overlay writes. A nested
+    /// [`Session::rebuild_table`] reads it to choose a savepoint over `BEGIN`
+    /// (which cannot start inside the already-open transaction). Never touches
+    /// the client-visible [`Session::in_transaction`] flag.
+    in_managed_savepoint: bool,
+
+    /// Whether the type-fidelity overlay tables have been created on this
+    /// session's connection yet. Flipped true by the first
+    /// [`Session::ensure_overlay`] so the idempotent DDL runs at most once
+    /// per session. See [`Session::ensure_overlay`].
+    overlay_ready: bool,
+
     dialect: Dialect,
     cache: Arc<TranslateCache>,
 }
@@ -257,6 +270,8 @@ impl Session {
             found_rows: 0,
             user_locks_held: false,
             sql_mode: None,
+            in_managed_savepoint: false,
+            overlay_ready: false,
             dialect,
             cache,
         }
@@ -467,6 +482,17 @@ impl Session {
             )));
         }
 
+        // A DDL statement and the type-fidelity overlay writes translated for
+        // it must commit or roll back together, so the overlay can never end
+        // up out of step with the schema. When the batch carries overlay
+        // writes, run it inside a savepoint and return the DDL's result rather
+        // than an overlay INSERT's affected-row count.
+        if translated.iter().any(is_overlay_write_result) {
+            let last = self.run_batch_atomically(&translated, params).await?;
+            // Overlay batches are DDL; they never carry SQL_CALC_FOUND_ROWS.
+            return Ok(last);
+        }
+
         // Empty input (zero statements) returns OK, as the wire path does.
         let mut last = SessionResult::Ok(self.ok(0, 0, true));
 
@@ -651,6 +677,45 @@ impl Session {
         }
     }
 
+    /// Create the type-fidelity overlay tables (`_litewire_columns`,
+    /// `_litewire_tables`) on this session's connection if they do not already
+    /// exist. Idempotent and once-per-session: a guard flag makes every call
+    /// after the first a no-op, and the DDL itself is `CREATE TABLE IF NOT
+    /// EXISTS`.
+    ///
+    /// The catalog views every frontend substitutes for a client's schema
+    /// introspection (`information_schema.*`, `SHOW [FULL] COLUMNS`,
+    /// `DESCRIBE`, and the Postgres/TDS equivalents) LEFT JOIN the overlay so a
+    /// declared type survives a backend pragma that drops it (Turso reports
+    /// `char` for `char(36)`). The join target must therefore exist even on a
+    /// database that never captured a width-bearing column — a fresh database,
+    /// or one that predates the overlay. Not scoped to a dialect: the
+    /// substitution runs for every frontend, so a Postgres or TDS client's
+    /// catalog query references the overlay too and must find it. The overlay
+    /// DDL is plain SQLite.
+    ///
+    /// Wire frontends that reach the backend through a path *other* than
+    /// [`Session::run_translated`] — e.g. describing a prepared statement via
+    /// the public [`Session::conn`] escape hatch — must call this first so the
+    /// backend can parse a catalog query that joins the overlay.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Db`] if the backend rejects the overlay DDL.
+    pub async fn ensure_overlay(&mut self) -> Result<(), SessionError> {
+        if self.overlay_ready {
+            return Ok(());
+        }
+        for ddl in litewire_translate::overlay::create_overlay_tables() {
+            self.conn
+                .execute(&ddl, &[])
+                .await
+                .map_err(map_backend_err)?;
+        }
+        self.overlay_ready = true;
+        Ok(())
+    }
+
     /// Execute one already-translated SQLite statement of a known
     /// [`StatementKind`], updating transaction state for
     /// [`StatementKind::Transaction`] statements.
@@ -674,6 +739,18 @@ impl Session {
     ) -> Result<SessionResult, SessionError> {
         match kind {
             StatementKind::Query => {
+                // A catalog view that LEFT JOINs the type-fidelity overlay
+                // (`information_schema.*`, `SHOW [FULL] COLUMNS`, `SHOW
+                // CREATE`, and the Postgres/TDS equivalents) needs the overlay
+                // tables to exist even on a database that never captured a
+                // width-bearing column. Create them lazily, only when the
+                // translated statement actually names the overlay, so an
+                // ordinary query (and anything that perturbs the backend by
+                // writing, e.g. `ATTACH`/DDL) is untouched. Not scoped to a
+                // dialect: the substitution runs for every frontend.
+                if litewire_translate::overlay::references_overlay(sql) {
+                    self.ensure_overlay().await?;
+                }
                 let rs = self
                     .conn
                     .query(sql, params)
@@ -870,7 +947,12 @@ impl Session {
             .collect();
         let stmts = plan.statements(&table_sql, &dependents)?;
 
-        let (open, commit, rollback) = if self.in_transaction {
+        // A savepoint when a transaction is already live — the client's own, or
+        // the `litewire_ddl` one `run_batch_atomically` opened around this
+        // rebuild and its overlay writes — since `BEGIN` cannot nest; otherwise
+        // a plain transaction.
+        let nested = self.in_transaction || self.in_managed_savepoint;
+        let (open, commit, rollback) = if nested {
             (
                 "SAVEPOINT litewire_rebuild",
                 "RELEASE SAVEPOINT litewire_rebuild",
@@ -886,7 +968,7 @@ impl Session {
         for s in &stmts {
             if let Err(e) = self.conn.execute(s, &[]).await {
                 let _ = self.conn.execute(rollback, &[]).await;
-                if self.in_transaction {
+                if nested {
                     let _ = self
                         .conn
                         .execute("RELEASE SAVEPOINT litewire_rebuild", &[])
@@ -1010,6 +1092,59 @@ impl Session {
         }
     }
 
+    /// Run a translated batch of a DDL statement plus the overlay writes
+    /// generated for it as one atomic unit, inside the `litewire_ddl`
+    /// savepoint (like [`Session::rebuild_table`]). A savepoint is used rather
+    /// than `BEGIN` so it nests whether or not the client already has an
+    /// explicit transaction open; SQLite starts a transaction for a top-level
+    /// savepoint and the matching `RELEASE` commits it.
+    ///
+    /// Returns the result of the last non-overlay statement — the DDL — so the
+    /// caller sees the DDL's affected-row count (0), not an overlay INSERT's.
+    /// On any failure the savepoint is rolled back and released, leaving the
+    /// schema and overlay both unchanged.
+    async fn run_batch_atomically(
+        &mut self,
+        results: &[TranslateResult],
+        params: &[Value],
+    ) -> Result<SessionResult, SessionError> {
+        self.conn
+            .execute("SAVEPOINT litewire_ddl", &[])
+            .await
+            .map_err(map_backend_err)?;
+        self.in_managed_savepoint = true;
+
+        let mut primary: Option<SessionResult> = None;
+        for result in results {
+            match self.dispatch(result, params).await {
+                Ok(r) => {
+                    if !is_overlay_write_result(result) {
+                        primary = Some(r);
+                    }
+                }
+                Err(e) => {
+                    self.in_managed_savepoint = false;
+                    let _ = self
+                        .conn
+                        .execute("ROLLBACK TO SAVEPOINT litewire_ddl", &[])
+                        .await;
+                    let _ = self
+                        .conn
+                        .execute("RELEASE SAVEPOINT litewire_ddl", &[])
+                        .await;
+                    return Err(e);
+                }
+            }
+        }
+
+        self.in_managed_savepoint = false;
+        self.conn
+            .execute("RELEASE SAVEPOINT litewire_ddl", &[])
+            .await
+            .map_err(map_backend_err)?;
+        Ok(primary.unwrap_or_else(|| SessionResult::Ok(self.ok(0, 0, false))))
+    }
+
     /// Fallback for `DROP INDEX` of an index created before litewire scoped
     /// MySQL index names to their table.
     ///
@@ -1073,6 +1208,13 @@ fn dropped_index_name(sql: &str) -> Option<&str> {
     let name = sql.strip_prefix("DROP INDEX `")?.strip_suffix('`')?;
     (name.contains(litewire_translate::mysql::INDEX_NAME_SEPARATOR) && !name.contains('`'))
         .then_some(name)
+}
+
+/// Is this translated result a type-fidelity overlay write (see
+/// [`litewire_translate::overlay::is_overlay_write`])? Only a plain `Sql`
+/// result can be one; a rebuild/metadata/no-op never is.
+fn is_overlay_write_result(result: &TranslateResult) -> bool {
+    matches!(result, TranslateResult::Sql(s) if litewire_translate::overlay::is_overlay_write(s))
 }
 
 fn map_backend_err(e: BackendError) -> SessionError {

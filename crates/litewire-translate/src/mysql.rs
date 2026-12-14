@@ -960,6 +960,28 @@ pub fn expand_alter_table(stmt: Statement) -> Result<Vec<Expanded>, TranslateErr
                     )));
                 }
             }),
+            // `ADD [CONSTRAINT] FOREIGN KEY / CHECK / PRIMARY KEY`: SQLite has
+            // no in-place `ADD CONSTRAINT`, so these ride a table rebuild. The
+            // `UNIQUE` / `INDEX` forms are handled below as `CREATE INDEX`.
+            AlterTableOperation::AddConstraint(c)
+                if matches!(
+                    c,
+                    TableConstraint::ForeignKey { .. }
+                        | TableConstraint::Check { .. }
+                        | TableConstraint::PrimaryKey { .. }
+                ) =>
+            {
+                Some(ColumnChange::AddConstraint(c.clone()))
+            }
+            // `DROP FOREIGN KEY <sym>` / `DROP CONSTRAINT <name>` — remove the
+            // named table constraint via a rebuild.
+            AlterTableOperation::DropForeignKey { name }
+            | AlterTableOperation::DropConstraint { name, .. } => {
+                Some(ColumnChange::DropConstraintNamed {
+                    name: name.value.clone(),
+                })
+            }
+            AlterTableOperation::DropPrimaryKey => Some(ColumnChange::DropPrimaryKey),
             _ => None,
         };
         if let Some(change) = column_change {
@@ -1198,7 +1220,71 @@ fn rewrite_column_def(col: &mut sqlparser::ast::ColumnDef) {
 /// integer (reported `bigint`). The unsigned boolean idiom is vanishingly rare,
 /// and the affinity collapse already discards `UNSIGNED`, so there is no faithful
 /// `tinyint(1) unsigned` to report anyway.
+///
+/// Under the faithful capture policy (the default, [`crate::types`]) the
+/// declared type for the types [`faithful_mysql`] recognises is preserved
+/// instead — stored verbatim, or behind an affinity anchor so the storage
+/// affinity stays exactly what this collapse would have produced. Integer
+/// widths/`unsigned` and the text/blob families still collapse: an integer PK
+/// must stay exactly `INTEGER` to remain a SQLite rowid alias (the
+/// `AUTO_INCREMENT` path), and WordPress depends on text affinity reporting as
+/// `longtext`. Those are deferred to a later PR.
 fn rewrite_data_type(dt: &DataType) -> DataType {
+    let collapsed = collapse_data_type(dt);
+    if crate::types::faithful_capture()
+        && let Some(text) = faithful_mysql(dt)
+    {
+        let today = crate::types::Affinity::of_data_type(&collapsed);
+        return crate::types::raw_type(&crate::types::anchored(&text, today));
+    }
+    collapsed
+}
+
+/// The faithful MySQL declared-type text for the types type fidelity
+/// preserves, or `None` for a type that still collapses to its affinity
+/// (integers, floats, text/blob families, `enum`/`set` — whose value list is
+/// carried in the overlay instead). The text is lowercased, MySQL-spelled, and
+/// valid SQLite type grammar once an anchor is prepended by the caller.
+#[must_use]
+pub fn faithful_mysql(dt: &DataType) -> Option<String> {
+    use sqlparser::ast::{BinaryLength, CharacterLength};
+
+    fn char_len(name: &str, len: Option<&CharacterLength>) -> String {
+        match len {
+            Some(CharacterLength::IntegerLength { length, .. }) => format!("{name}({length})"),
+            _ => name.to_string(),
+        }
+    }
+    fn opt_u64(name: &str, n: Option<u64>) -> String {
+        n.map_or_else(|| name.to_string(), |n| format!("{name}({n})"))
+    }
+
+    let text = match dt {
+        DataType::Char(len) | DataType::Character(len) => char_len("char", len.as_ref()),
+        DataType::Varchar(len) => char_len("varchar", len.as_ref()),
+        DataType::Binary(n) => opt_u64("binary", *n),
+        DataType::Varbinary(len) => match len {
+            Some(BinaryLength::IntegerLength { length }) => format!("varbinary({length})"),
+            Some(BinaryLength::Max) => return None,
+            None => "varbinary".to_string(),
+        },
+        DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
+            format!("decimal{info}")
+        }
+        DataType::Datetime(p) => opt_u64("datetime", *p),
+        DataType::Timestamp(p, _) => opt_u64("timestamp", *p),
+        DataType::Time(p, _) => opt_u64("time", *p),
+        DataType::Date => "date".to_string(),
+        DataType::JSON | DataType::JSONB => "json".to_string(),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// Collapse a MySQL type to its SQLite storage affinity. This is litewire's
+/// pre-fidelity behaviour and remains the fallback for non-preserved types and
+/// for the `affinity` capture policy.
+fn collapse_data_type(dt: &DataType) -> DataType {
     match dt {
         // Boolean / `tinyint(1)` -> keep `TINYINT(1)` (see fn docs).
         DataType::Boolean | DataType::Bool | DataType::TinyInt(Some(1)) => {
@@ -1425,7 +1511,9 @@ mod tests {
         .unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("VARCHAR"), "VARCHAR not rewritten: {sql}");
+        // Type fidelity: the declared length is preserved (it has TEXT affinity
+        // already, so no anchor is needed).
+        assert!(upper.contains("VARCHAR(255)"), "varchar length lost: {sql}");
     }
 
     #[test]
@@ -1457,11 +1545,11 @@ mod tests {
         .unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains("DATETIME"), "DATETIME not rewritten: {sql}");
-        assert!(
-            !upper.contains("TIMESTAMP"),
-            "TIMESTAMP not rewritten: {sql}"
-        );
+        // Type fidelity: the declared types are preserved behind a `TEXT`
+        // affinity anchor (verbatim `datetime` would be NUMERIC affinity).
+        assert!(upper.contains("DATETIME"), "datetime lost: {sql}");
+        assert!(upper.contains("TIMESTAMP"), "timestamp lost: {sql}");
+        assert!(upper.contains("TEXT"), "affinity anchor missing: {sql}");
     }
 
     #[test]
@@ -1526,8 +1614,9 @@ mod tests {
         let results = translate("CREATE TABLE t (data JSON)", Dialect::MySQL).unwrap();
         let sql = extract_sql(&results[0]);
         let upper = sql.to_ascii_uppercase();
-        assert!(!upper.contains(" JSON"), "JSON not rewritten: {sql}");
-        assert!(upper.contains("TEXT"), "no TEXT found: {sql}");
+        // Type fidelity: `json` is preserved behind a `TEXT` affinity anchor.
+        assert!(upper.contains("JSON"), "json lost: {sql}");
+        assert!(upper.contains("TEXT"), "affinity anchor missing: {sql}");
     }
 
     // ── Real-app DDL (WordPress / Laravel shapes) ───────────────────────────
@@ -1584,7 +1673,14 @@ mod tests {
         .unwrap();
         // The table, then one named index per key (MySQL names, scoped to
         // the table): the unique one keeps upserts working, the plain one
-        // keeps the query plans.
+        // keeps the query plans. Type fidelity appends `_litewire_*` overlay
+        // bookkeeping (the width-bearing varchar columns), skipped here.
+        let results: Vec<TranslateResult> = results
+            .into_iter()
+            .filter(
+                |r| !matches!(r, TranslateResult::Sql(s) if crate::overlay::is_overlay_write(s)),
+            )
+            .collect();
         assert_eq!(results.len(), 3, "{results:?}");
         let table = extract_sql(&results[0]).to_ascii_uppercase();
         assert!(
@@ -2107,8 +2203,16 @@ mod tests {
 
     fn one(sql: &str) -> String {
         let results = translate(sql, Dialect::MySQL).unwrap();
-        assert_eq!(results.len(), 1, "{sql}: {results:?}");
-        extract_sql(&results[0]).to_string()
+        // Type fidelity appends `_litewire_*` overlay bookkeeping after the DDL;
+        // these helpers test the translated statement itself, so skip them.
+        let non_overlay: Vec<&TranslateResult> = results
+            .iter()
+            .filter(
+                |r| !matches!(r, TranslateResult::Sql(s) if crate::overlay::is_overlay_write(s)),
+            )
+            .collect();
+        assert_eq!(non_overlay.len(), 1, "{sql}: {results:?}");
+        extract_sql(non_overlay[0]).to_string()
     }
 
     fn is_noop(sql: &str) -> bool {
