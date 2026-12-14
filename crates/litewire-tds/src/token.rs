@@ -416,6 +416,45 @@ pub fn write_done(buf: &mut BytesMut, status: u16, row_count: u64) {
     buf.put_u64_le(row_count); // DoneRowCount (8 bytes in TDS 7.2+)
 }
 
+/// `DONE_MORE`: another result follows in the same response.
+pub const DONE_MORE: u16 = 0x0001;
+
+pub const TOKEN_RETURNSTATUS: u8 = 0x79;
+pub const TOKEN_RETURNVALUE: u8 = 0xAC;
+pub const TOKEN_DONEPROC: u8 = 0xFE;
+
+/// Write a RETURNSTATUS token (the stored-procedure return code).
+pub fn write_return_status(buf: &mut BytesMut, status: i32) {
+    buf.put_u8(TOKEN_RETURNSTATUS);
+    buf.put_i32_le(status);
+}
+
+/// Write a RETURNVALUE token carrying an OUTPUT `int` parameter.
+pub fn write_return_value_int(buf: &mut BytesMut, ordinal: u16, name: &str, value: i32) {
+    buf.put_u8(TOKEN_RETURNVALUE);
+    buf.put_u16_le(ordinal);
+    let units: Vec<u16> = name.encode_utf16().collect();
+    buf.put_u8(units.len() as u8);
+    for u in units {
+        buf.put_u16_le(u);
+    }
+    buf.put_u8(0x01); // status: output parameter
+    buf.put_u32_le(0); // user type
+    buf.put_u16_le(0x0001); // flags: nullable
+    buf.put_u8(0x26); // INTN
+    buf.put_u8(4); // max length
+    buf.put_u8(4); // actual length
+    buf.put_i32_le(value);
+}
+
+/// Write a DONEPROC token (end of an RPC).
+pub fn write_doneproc(buf: &mut BytesMut, status: u16, row_count: u64) {
+    buf.put_u8(TOKEN_DONEPROC);
+    buf.put_u16_le(status);
+    buf.put_u16_le(0);
+    buf.put_u64_le(row_count);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

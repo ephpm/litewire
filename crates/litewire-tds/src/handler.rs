@@ -3,6 +3,8 @@
 //! Manages the lifecycle of a single TDS client connection:
 //! Pre-Login → Login7 → SQL Batch / RPC loop.
 
+use std::collections::HashMap;
+
 use bytes::{BufMut, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, warn};
@@ -12,6 +14,7 @@ use litewire_session::Session;
 use litewire_translate::{self, Dialect, StatementKind, TranslateResult, classify};
 
 use crate::packet::{self, DEFAULT_PACKET_SIZE, PacketType};
+use crate::rpc;
 use crate::token;
 
 /// Per-connection transaction state for TDS.
@@ -25,6 +28,10 @@ struct TdsSession {
     /// Log the inbound statement with the parser error on a translation
     /// failure. Off by default (see [`crate::TdsFrontendConfig`]).
     log_failed_sql: bool,
+    /// Statements registered by `sp_prepare` / `sp_prepexec`, by handle.
+    prepared: HashMap<i32, Prepared>,
+    /// Next statement handle to hand out.
+    next_handle: i32,
 }
 
 impl TdsSession {
@@ -34,6 +41,8 @@ impl TdsSession {
             next_tran_id: 1,
             current_tran_id: 0,
             log_failed_sql,
+            prepared: HashMap::new(),
+            next_handle: 1,
         }
     }
 
@@ -120,6 +129,15 @@ where
             PacketType::RpcRequest => {
                 // Basic RPC support: try to extract SQL from sp_executesql.
                 handle_rpc_request(
+                    &mut stream,
+                    lw_session.conn.as_ref(),
+                    &msg.payload,
+                    &mut session,
+                )
+                .await?;
+            }
+            PacketType::TransactionManager => {
+                handle_tm_request(
                     &mut stream,
                     lw_session.conn.as_ref(),
                     &msg.payload,
@@ -287,7 +305,7 @@ async fn handle_sql_batch<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     };
 
     debug!(sql = %sql, "TDS SQL batch");
-    execute_sql(stream, backend, &sql, &[], session).await
+    execute_sql(stream, backend, &sql, session).await
 }
 
 /// Skip the ALL_HEADERS section in a TDS request payload.
@@ -306,120 +324,254 @@ fn skip_all_headers(payload: &[u8]) -> usize {
     }
 }
 
-/// Handle an RPC request.
+/// Parameter values for one RPC, keyed by lowercased name without the `@`.
+type NamedParams = HashMap<String, Value>;
+
+/// A statement registered by `sp_prepare` / `sp_prepexec`.
 ///
-/// Minimal implementation: extracts SQL from sp_executesql calls.
+/// Only the SQL text and the declared parameter names are retained: the
+/// handle is a per-connection alias, not a compiled plan. Translation is
+/// memoized by `litewire_translate`'s own cache and the backend caches
+/// parameterized statements, so re-running by handle costs no more than
+/// re-sending the text via `sp_executesql`.
+struct Prepared {
+    sql: String,
+    decl_names: Vec<String>,
+}
+
+/// Handle an RPC request: decode it, run it, frame the response.
+///
+/// Implemented procedures: `sp_executesql`, `sp_prepare`, `sp_execute`,
+/// `sp_prepexec`, `sp_unprepare`, plus `sp_reset_connection` (a no-op, sent by
+/// pooled clients on checkout). Cursor procedures and anything else get an
+/// explicit error rather than a silent empty success.
 async fn handle_rpc_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     backend: &dyn BackendConn,
     payload: &[u8],
     session: &mut TdsSession,
 ) -> std::io::Result<()> {
-    // RPC format: ALL_HEADERS + NameLenOrProcID(u16) + ...
-    // If NameLenOrProcID == 0xFFFF, it's a well-known proc ID (u16).
-    // sp_executesql = proc ID 10.
     let rpc_start = skip_all_headers(payload);
-    let payload = &payload[rpc_start..];
+    let call = match rpc::parse_rpc_call(&payload[rpc_start..]) {
+        Ok(c) => c,
+        Err(e) => return send_error(stream, &format!("RPC request: {e}")).await,
+    };
+    let resp = dispatch_rpc(backend, call, session).await;
+    packet::write_message(stream, PacketType::Response, &resp, DEFAULT_PACKET_SIZE).await
+}
 
-    if payload.len() < 4 {
-        return send_error(stream, "RPC request too short").await;
+/// Positional user params -> name map. An unnamed parameter (JDBC style) takes
+/// its name from the `@params` declaration at the same position.
+fn bind_user_params(user: &[rpc::RpcParam], decl_names: &[String]) -> NamedParams {
+    let mut map = NamedParams::new();
+    for (i, p) in user.iter().enumerate() {
+        let name = if p.name.is_empty() {
+            decl_names.get(i).cloned().unwrap_or_default()
+        } else {
+            p.name.clone()
+        };
+        map.insert(name.to_ascii_lowercase(), p.value.clone());
     }
+    map
+}
 
-    let name_len = u16::from_le_bytes([payload[0], payload[1]]);
-
-    if name_len == 0xFFFF {
-        // Well-known procedure.
-        let proc_id = u16::from_le_bytes([payload[2], payload[3]]);
-        if proc_id == 10 {
-            // sp_executesql — extract the SQL parameter.
-            return handle_sp_executesql(stream, backend, &payload[4..], session).await;
-        }
+fn text_arg(params: &[rpc::RpcParam], idx: usize) -> Option<String> {
+    match params.get(idx).map(|p| &p.value) {
+        Some(Value::Text(s)) => Some(s.clone()),
+        _ => None,
     }
+}
 
-    // For other RPC calls, try to extract the procedure name and treat as SQL.
-    debug!("unsupported RPC request, sending empty response");
+fn rpc_error(msg: &str) -> BytesMut {
     let mut resp = BytesMut::new();
+    token::write_error(&mut resp, 50000, msg);
+    token::write_doneproc(&mut resp, token::DONE_FINAL, 0);
+    resp
+}
+
+/// Run one decoded RPC and build its complete response token stream.
+async fn dispatch_rpc(
+    backend: &dyn BackendConn,
+    call: rpc::RpcCall,
+    session: &mut TdsSession,
+) -> BytesMut {
+    use rpc::proc_id;
+
+    let params = &call.params;
+    // (ordinal, name, value) of OUTPUT ints to return (the statement handle).
+    let mut outputs: Vec<(u16, String, i32)> = Vec::new();
+
+    let mut resp = match call.proc.canonical_id() {
+        Some(proc_id::SP_EXECUTESQL) => {
+            let Some(sql) = text_arg(params, 0) else {
+                return rpc_error("sp_executesql: the statement must be a non-null string");
+            };
+            let decl = text_arg(params, 1).unwrap_or_default();
+            debug!(sql = %sql, nparams = params.len().saturating_sub(2), "sp_executesql");
+            let named = bind_user_params(
+                params.get(2..).unwrap_or_default(),
+                &rpc::parse_param_decl_names(&decl),
+            );
+            build_response(backend, &sql, Some(&named), session).await
+        }
+        Some(id @ (proc_id::SP_PREPARE | proc_id::SP_PREPEXEC)) => {
+            let Some(sql) = text_arg(params, 2) else {
+                return rpc_error("sp_prepare: the statement must be a non-null string");
+            };
+            let decl = text_arg(params, 1).unwrap_or_default();
+            let decl_names = rpc::parse_param_decl_names(&decl);
+            let handle = session.next_handle;
+            session.next_handle += 1;
+            outputs.push((
+                0,
+                format!("@{}", params.first().map_or("handle", |p| p.name.as_str())),
+                handle,
+            ));
+            let mut resp = BytesMut::new();
+            if id == proc_id::SP_PREPEXEC {
+                let named = bind_user_params(params.get(3..).unwrap_or_default(), &decl_names);
+                resp = build_response(backend, &sql, Some(&named), session).await;
+            }
+            session
+                .prepared
+                .insert(handle, Prepared { sql, decl_names });
+            resp
+        }
+        Some(proc_id::SP_EXECUTE) => {
+            let handle = match params.first().map(|p| &p.value) {
+                Some(Value::Integer(h)) => i32::try_from(*h).unwrap_or(-1),
+                _ => -1,
+            };
+            let Some(prep) = session.prepared.get(&handle) else {
+                return rpc_error(&format!("sp_execute: unknown prepared handle {handle}"));
+            };
+            let (sql, decl_names) = (prep.sql.clone(), prep.decl_names.clone());
+            let named = bind_user_params(params.get(1..).unwrap_or_default(), &decl_names);
+            build_response(backend, &sql, Some(&named), session).await
+        }
+        Some(proc_id::SP_UNPREPARE) => {
+            if let Some(Value::Integer(h)) = params.first().map(|p| &p.value) {
+                session.prepared.remove(&i32::try_from(*h).unwrap_or(-1));
+            }
+            BytesMut::new()
+        }
+        _ => match &call.proc {
+            rpc::RpcProc::Name(n) if n.eq_ignore_ascii_case("sp_reset_connection") => {
+                // Pooled-connection reset: roll back anything left open.
+                if session.in_transaction {
+                    let mut scratch = BytesMut::new();
+                    run_transaction_cmd(&mut scratch, backend, "ROLLBACK", session).await;
+                }
+                session.prepared.clear();
+                BytesMut::new()
+            }
+            other => {
+                warn!(?other, "unsupported RPC");
+                return rpc_error(&format!("unsupported RPC procedure {other:?}"));
+            }
+        },
+    };
+
+    finish_rpc(&mut resp, &outputs);
+    resp
+}
+
+/// Turn the statement token stream into an RPC response.
+///
+/// Marks the last `DONE` with `DONE_MORE`, then appends `RETURNSTATUS 0`, any
+/// OUTPUT `RETURNVALUE`s and the closing `DONEPROC`, as SQL Server does.
+fn finish_rpc(resp: &mut BytesMut, outputs: &[(u16, String, i32)]) {
+    // DONE token = 0xFD + status(2) + curcmd(2) + rowcount(8) = 13 bytes.
+    if resp.len() >= 13 && resp[resp.len() - 13] == token::TOKEN_DONE {
+        let at = resp.len() - 12;
+        let status = u16::from_le_bytes([resp[at], resp[at + 1]]) | token::DONE_MORE;
+        resp[at..at + 2].copy_from_slice(&status.to_le_bytes());
+    }
+    token::write_return_status(resp, 0);
+    for (ordinal, name, value) in outputs {
+        token::write_return_value_int(resp, *ordinal, name, *value);
+    }
+    token::write_doneproc(resp, token::DONE_FINAL, 0);
+}
+
+/// Handle a Transaction Manager request (packet type 0x0E).
+///
+/// This is what `SqlConnection.BeginTransaction()` / `Commit()` /
+/// `Rollback()` send (EF Core `SaveChanges` uses it). Without a reply the
+/// client blocks forever waiting for the ENVCHANGE.
+async fn handle_tm_request<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    backend: &dyn BackendConn,
+    payload: &[u8],
+    session: &mut TdsSession,
+) -> std::io::Result<()> {
+    let start = skip_all_headers(payload);
+    let req = match rpc::parse_tm_request(&payload[start..]) {
+        Ok(r) => r,
+        Err(e) => return send_error(stream, &e).await,
+    };
+    debug!(?req, "TDS transaction manager request");
+
+    let mut resp = BytesMut::new();
+    let ok = match req {
+        rpc::TmRequest::Begin => begin_xact(&mut resp, backend, session).await,
+        rpc::TmRequest::Commit { begin_new } => {
+            run_transaction_cmd(&mut resp, backend, "COMMIT", session).await
+                && (!begin_new || begin_xact(&mut resp, backend, session).await)
+        }
+        rpc::TmRequest::Rollback { name, begin_new } if name.is_empty() => {
+            run_transaction_cmd(&mut resp, backend, "ROLLBACK", session).await
+                && (!begin_new || begin_xact(&mut resp, backend, session).await)
+        }
+        // Named rollback = ROLLBACK TO SAVEPOINT; the transaction stays open
+        // and no ENVCHANGE is sent.
+        rpc::TmRequest::Rollback { name, .. } => {
+            run_savepoint_cmd(
+                &mut resp,
+                backend,
+                &format!("ROLLBACK TO {}", quote_ident(&name)),
+            )
+            .await
+        }
+        rpc::TmRequest::Save { name } => {
+            run_savepoint_cmd(
+                &mut resp,
+                backend,
+                &format!("SAVEPOINT {}", quote_ident(&name)),
+            )
+            .await
+        }
+    };
+    let _ = ok; // an error token was already written on failure
     token::write_done(&mut resp, token::DONE_FINAL, 0);
     packet::write_message(stream, PacketType::Response, &resp, DEFAULT_PACKET_SIZE).await
 }
 
-/// Handle sp_executesql RPC.
-///
-/// Extracts the SQL text from the first NVARCHAR parameter.
-async fn handle_sp_executesql<S: AsyncReadExt + AsyncWriteExt + Unpin>(
-    stream: &mut S,
+async fn begin_xact(
+    resp: &mut BytesMut,
     backend: &dyn BackendConn,
-    data: &[u8],
     session: &mut TdsSession,
-) -> std::io::Result<()> {
-    // After the proc ID, we have option flags (u16), then parameters.
-    // Skip option flags.
-    if data.len() < 2 {
-        return send_error(stream, "sp_executesql: missing option flags").await;
+) -> bool {
+    if session.in_transaction {
+        token::write_error(resp, 50000, "nested transactions are not supported");
+        return false;
     }
-    let rest = &data[2..];
+    run_transaction_cmd(resp, backend, "BEGIN", session).await
+}
 
-    // First parameter is the SQL text (NVARCHAR).
-    // Parameter format: name_len(u8) + name(utf16) + status(u8) + TYPE_INFO + value
-    // For sp_executesql, the first param has no name (len=0).
-    match extract_nvarchar_param(rest) {
-        Some(sql) => {
-            debug!(sql = %sql, "sp_executesql");
-            execute_sql(stream, backend, &sql, &[], session).await
+async fn run_savepoint_cmd(resp: &mut BytesMut, backend: &dyn BackendConn, sql: &str) -> bool {
+    match backend.execute(sql, &[]).await {
+        Ok(_) => true,
+        Err(e) => {
+            token::write_error(resp, 50000, &e.to_string());
+            false
         }
-        None => send_error(stream, "sp_executesql: failed to extract SQL parameter").await,
     }
 }
 
-/// Try to extract the first NVARCHAR parameter value from RPC parameter data.
-fn extract_nvarchar_param(data: &[u8]) -> Option<String> {
-    let mut pos = 0;
-
-    // Parameter name length (u8).
-    if pos >= data.len() {
-        return None;
-    }
-    let name_len = data[pos] as usize;
-    pos += 1;
-    pos += name_len * 2; // Skip name (UTF-16LE).
-
-    // Status flags (u8).
-    if pos >= data.len() {
-        return None;
-    }
-    pos += 1; // Skip status byte.
-
-    // TYPE_INFO for NVARCHAR: type_id(0xE7) + max_len(u16) + collation(5)
-    if pos >= data.len() {
-        return None;
-    }
-    let type_id = data[pos];
-    pos += 1;
-
-    if type_id == 0xE7 {
-        // NVARCHAR
-        if pos + 2 + 5 > data.len() {
-            return None;
-        }
-        pos += 2; // Skip max_length.
-        pos += 5; // Skip collation.
-    } else {
-        // Unknown type, try to skip.
-        return None;
-    }
-
-    // Value: length(u16) + data
-    if pos + 2 > data.len() {
-        return None;
-    }
-    let val_len = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-    pos += 2;
-
-    if val_len == 0xFFFF || pos + val_len > data.len() {
-        return None; // NULL or insufficient data.
-    }
-
-    decode_utf16le(&data[pos..pos + val_len])
+/// Double-quote an identifier for SQLite.
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// First 2000 characters of `sql`, with an explicit elision marker, so a huge
@@ -440,9 +592,25 @@ async fn execute_sql<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     stream: &mut S,
     backend: &dyn BackendConn,
     sql: &str,
-    params: &[Value],
     session: &mut TdsSession,
 ) -> std::io::Result<()> {
+    let resp = build_response(backend, sql, None, session).await;
+    packet::write_message(stream, PacketType::Response, &resp, DEFAULT_PACKET_SIZE).await
+}
+
+/// Translate `sql` from T-SQL, run it, and build the response token stream.
+///
+/// `named` carries the RPC parameter values; each translated statement binds
+/// the ones it references (see [`rpc::named_param_order`]). `None` (a plain
+/// SQL batch) binds nothing.
+async fn build_response(
+    backend: &dyn BackendConn,
+    sql: &str,
+    named: Option<&NamedParams>,
+    session: &mut TdsSession,
+) -> BytesMut {
+    let mut resp = BytesMut::new();
+
     // Translate from T-SQL to SQLite.
     let translated = match litewire_translate::translate(sql, Dialect::TDS) {
         Ok(r) => r,
@@ -452,11 +620,11 @@ async fn execute_sql<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             } else {
                 warn!("SQL translation error: {e}");
             }
-            return send_error(stream, &e.to_string()).await;
+            token::write_error(&mut resp, 50000, &e.to_string());
+            token::write_done(&mut resp, token::DONE_FINAL, 0);
+            return resp;
         }
     };
-
-    let mut resp = BytesMut::new();
 
     for result in translated {
         match result {
@@ -465,27 +633,30 @@ async fn execute_sql<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
             TranslateResult::Metadata(meta) => {
                 let sqlite_sql = meta.to_sqlite_sql();
-                write_query_result(&mut resp, backend, &sqlite_sql, params).await;
+                let params = bind_named(&sqlite_sql, named);
+                write_query_result(&mut resp, backend, &sqlite_sql, &params).await;
             }
             // Only the MySQL dialect produces table rebuilds.
             TranslateResult::RebuildTable(_) => {
-                return send_error(stream, "table rebuilds are MySQL-only").await;
+                token::write_error(&mut resp, 50000, "table rebuilds are MySQL-only");
+                token::write_done(&mut resp, token::DONE_FINAL, 0);
+                return resp;
             }
             TranslateResult::Sql(sqlite_sql) => {
                 if sqlite_sql.is_empty() {
                     token::write_done(&mut resp, token::DONE_FINAL, 0);
                 } else {
-                    let kind = classify(&sqlite_sql);
-                    match kind {
+                    let params = bind_named(&sqlite_sql, named);
+                    match classify(&sqlite_sql) {
                         StatementKind::Query => {
-                            write_query_result(&mut resp, backend, &sqlite_sql, params).await;
+                            write_query_result(&mut resp, backend, &sqlite_sql, &params).await;
                         }
                         StatementKind::Transaction => {
                             write_transaction_result(&mut resp, backend, &sqlite_sql, session)
                                 .await;
                         }
                         _ => {
-                            write_exec_result(&mut resp, backend, &sqlite_sql, params).await;
+                            write_exec_result(&mut resp, backend, &sqlite_sql, &params).await;
                         }
                     }
                 }
@@ -497,8 +668,59 @@ async fn execute_sql<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     if resp.is_empty() {
         token::write_done(&mut resp, token::DONE_FINAL, 0);
     }
+    resp
+}
 
-    packet::write_message(stream, PacketType::Response, &resp, DEFAULT_PACKET_SIZE).await
+/// Order the RPC parameter values the way SQLite numbers the statement's
+/// `@name` parameters (distinct names, by first appearance). A name the client
+/// did not supply binds NULL, mirroring SQL Server's "must declare" error being
+/// the client's concern rather than ours.
+fn bind_named(sql: &str, named: Option<&NamedParams>) -> Vec<Value> {
+    let Some(named) = named else {
+        return Vec::new();
+    };
+    rpc::named_param_order(sql)
+        .iter()
+        .map(|n| {
+            named
+                .get(&n.trim_start_matches('@').to_ascii_lowercase())
+                .cloned()
+                .unwrap_or(Value::Null)
+        })
+        .collect()
+}
+
+/// Run `BEGIN` / `COMMIT` / `ROLLBACK`, writing the matching ENVCHANGE token on
+/// success or an ERROR token on failure. Returns whether it succeeded. Does
+/// not write DONE.
+async fn run_transaction_cmd(
+    resp: &mut BytesMut,
+    backend: &dyn BackendConn,
+    sql: &str,
+    session: &mut TdsSession,
+) -> bool {
+    match backend.execute(sql, &[]).await {
+        Ok(_) => {
+            let upper = sql.trim().to_ascii_uppercase();
+            if upper.starts_with("BEGIN") || upper.starts_with("START") {
+                let tran_id = session.begin();
+                token::write_envchange_begin_tran(resp, tran_id);
+            } else if upper.starts_with("ROLLBACK TO") {
+                // Savepoint rollback: the transaction stays open.
+            } else if upper.starts_with("COMMIT") || upper.starts_with("END") {
+                let old_id = session.end();
+                token::write_envchange_commit_tran(resp, old_id);
+            } else if upper.starts_with("ROLLBACK") {
+                let old_id = session.end();
+                token::write_envchange_rollback_tran(resp, old_id);
+            }
+            true
+        }
+        Err(e) => {
+            token::write_error(resp, 50000, &e.to_string());
+            false
+        }
+    }
 }
 
 /// Execute a transaction command and write ENVCHANGE + DONE tokens.
@@ -508,26 +730,8 @@ async fn write_transaction_result(
     sql: &str,
     session: &mut TdsSession,
 ) {
-    match backend.execute(sql, &[]).await {
-        Ok(_) => {
-            let upper = sql.trim().to_ascii_uppercase();
-            if upper.starts_with("BEGIN") || upper.starts_with("START") {
-                let tran_id = session.begin();
-                token::write_envchange_begin_tran(resp, tran_id);
-            } else if upper.starts_with("COMMIT") {
-                let old_id = session.end();
-                token::write_envchange_commit_tran(resp, old_id);
-            } else if upper.starts_with("ROLLBACK") {
-                let old_id = session.end();
-                token::write_envchange_rollback_tran(resp, old_id);
-            }
-            token::write_done(resp, token::DONE_FINAL, 0);
-        }
-        Err(e) => {
-            token::write_error(resp, 50000, &e.to_string());
-            token::write_done(resp, token::DONE_FINAL, 0);
-        }
-    }
+    run_transaction_cmd(resp, backend, sql, session).await;
+    token::write_done(resp, token::DONE_FINAL, 0);
 }
 
 /// Execute a SELECT and write COLMETADATA + ROW + DONE tokens.
@@ -691,6 +895,47 @@ mod tests {
         session.end();
         session.begin();
         assert_eq!(session.next_tran_id, 3);
+    }
+
+    // ── RPC framing / binding ──────────────────────────────────────────────
+
+    #[test]
+    fn finish_rpc_marks_done_more_and_appends_doneproc() {
+        let mut resp = BytesMut::new();
+        token::write_done(&mut resp, token::DONE_COUNT, 3);
+        finish_rpc(&mut resp, &[(0, "@handle".into(), 9)]);
+        // DONE keeps its count flag and gains MORE.
+        assert_eq!(resp[0], token::TOKEN_DONE);
+        let st = u16::from_le_bytes([resp[1], resp[2]]);
+        assert_eq!(st, token::DONE_COUNT | token::DONE_MORE);
+        // RETURNSTATUS, RETURNVALUE, DONEPROC follow, in that order.
+        assert_eq!(resp[13], token::TOKEN_RETURNSTATUS);
+        assert_eq!(resp[18], token::TOKEN_RETURNVALUE);
+        assert_eq!(resp[resp.len() - 13], token::TOKEN_DONEPROC);
+    }
+
+    #[test]
+    fn bind_named_orders_by_sql_and_nulls_missing() {
+        let mut named = NamedParams::new();
+        named.insert("a".into(), Value::Integer(1));
+        named.insert("b".into(), Value::Text("x".into()));
+        let got = bind_named("SELECT @b, @a, @missing, @b", Some(&named));
+        assert_eq!(
+            got,
+            vec![Value::Text("x".into()), Value::Integer(1), Value::Null]
+        );
+        assert!(bind_named("SELECT @a", None).is_empty());
+    }
+
+    #[test]
+    fn unnamed_params_take_declared_names() {
+        let user = vec![rpc::RpcParam {
+            name: String::new(),
+            by_ref: false,
+            value: Value::Integer(5),
+        }];
+        let m = bind_user_params(&user, &["P0".to_string()]);
+        assert_eq!(m.get("p0"), Some(&Value::Integer(5)));
     }
 
     // ── skip_all_headers ───────────────────────────────────────────────────
