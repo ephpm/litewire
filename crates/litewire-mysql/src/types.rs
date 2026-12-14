@@ -1,6 +1,7 @@
 //! MySQL type mapping from SQLite column declarations.
 
 use litewire_backend::Value;
+use litewire_translate::types::{Affinity, CanonicalType, parse_declared};
 use opensrv_mysql::ColumnType;
 
 /// Map a runtime [`Value`] to the MySQL column type its binary encoding
@@ -25,33 +26,54 @@ pub fn mysql_type_for_value(value: &Value) -> ColumnType {
     }
 }
 
-/// Map a SQLite column declared type to a MySQL column type.
+/// Map a SQLite column's stored declared type to the MySQL result-set column
+/// type, driven by the type-fidelity resolver.
 ///
-/// Uses the declared type string from `PRAGMA table_info` or the column
-/// `decltype` in query results.
+/// `decltype` is the stored schema type as `column_decltype` / `PRAGMA
+/// table_info` report it — which, under type fidelity, is the faithful declared
+/// type, either verbatim (`char(36)`, `varchar(255)`) or behind an affinity
+/// anchor (`BLOB binary(16)`, `REAL decimal(10,2)`, `TEXT datetime`). The
+/// anchor is what keeps the SQLite storage affinity unchanged, and that
+/// affinity governs how [`write_result_set`](crate::handler) encodes each
+/// value on the wire: an integer as `LONGLONG`, a float as `DOUBLE`, a blob as
+/// bytes, text as a length-encoded string. opensrv's binary (prepared) protocol
+/// rejects a declared/actual type mismatch and drops the connection, so the
+/// column type **must** match the value encoding the affinity produces.
+///
+/// Affinity is therefore the wire-safety floor; the resolver's
+/// [`CanonicalType`] only refines *within* it — promoting a text/blob column to
+/// the faithful string-family type (`JSON`, a blob type) that the binary
+/// protocol accepts for a `&[u8]`/`str` payload. Integer and real columns have
+/// exactly one safe wire type each (`LONGLONG` / `DOUBLE`).
+///
+/// Column length and decimals are not set: opensrv's [`Column`] carries only a
+/// name, a type and flags, with no field for `column_length` / `decimals`, so
+/// there is nowhere to put them. The faithful lengths/precision are served
+/// through the catalog path (`information_schema.columns`, `SHOW FULL COLUMNS`,
+/// `SHOW CREATE TABLE`) instead, which is what ORMs reflect from.
+///
+/// [`Column`]: opensrv_mysql::Column
 #[must_use]
 pub fn sqlite_to_mysql_column_type(decltype: Option<&str>) -> ColumnType {
     let Some(dt) = decltype else {
         return ColumnType::MYSQL_TYPE_VAR_STRING;
     };
 
-    let upper = dt.to_ascii_uppercase();
-
-    if upper.contains("INT") {
-        ColumnType::MYSQL_TYPE_LONGLONG
-    } else if upper.contains("REAL") || upper.contains("FLOAT") || upper.contains("DOUBLE") {
-        ColumnType::MYSQL_TYPE_DOUBLE
-    } else if upper.contains("BLOB") || upper == "BYTEA" {
-        ColumnType::MYSQL_TYPE_BLOB
-    } else if upper.contains("TEXT")
-        || upper.contains("CHAR")
-        || upper.contains("CLOB")
-        || upper.contains("VARCHAR")
-    {
-        ColumnType::MYSQL_TYPE_VAR_STRING
-    } else {
-        // Default: treat as string.
-        ColumnType::MYSQL_TYPE_VAR_STRING
+    match Affinity::of(dt) {
+        // An integer value is written as `i64`; opensrv only accepts it against
+        // `LONGLONG`. A real value is written as `f64`; only `DOUBLE`.
+        Affinity::Integer => ColumnType::MYSQL_TYPE_LONGLONG,
+        Affinity::Real => ColumnType::MYSQL_TYPE_DOUBLE,
+        // Text / blob / numeric columns carry their value as a length-encoded
+        // string or blob. Refine to the faithful string-family type the binary
+        // protocol accepts for that payload; everything else stays VAR_STRING.
+        Affinity::Text | Affinity::Blob | Affinity::Numeric => match parse_declared(dt) {
+            CanonicalType::Json => ColumnType::MYSQL_TYPE_JSON,
+            CanonicalType::Binary { .. }
+            | CanonicalType::Varbinary { .. }
+            | CanonicalType::Blob { .. } => ColumnType::MYSQL_TYPE_BLOB,
+            _ => ColumnType::MYSQL_TYPE_VAR_STRING,
+        },
     }
 }
 
@@ -342,6 +364,72 @@ mod tests {
         // "INT" is checked first, so "MEDIUMINT UNSIGNED" still hits INT.
         assert_eq!(
             sqlite_to_mysql_column_type(Some("MEDIUMINT UNSIGNED")),
+            ColumnType::MYSQL_TYPE_LONGLONG
+        );
+    }
+
+    // ── Type-fidelity: the stored (anchored) forms must stay wire-safe ──────
+    //
+    // The resolver sees the declared type, but the result column type must
+    // match the SQLite storage affinity (how the row writer encodes the value)
+    // or opensrv's binary protocol drops the connection.
+
+    #[test]
+    fn fidelity_char36_is_string() {
+        // `char(36)` (CakePHP UUID PK): Text affinity, text value → string.
+        assert_eq!(
+            sqlite_to_mysql_column_type(Some("char(36)")),
+            ColumnType::MYSQL_TYPE_VAR_STRING
+        );
+    }
+
+    #[test]
+    fn fidelity_binary16_anchored_blob() {
+        // `binary(16)` is stored as `BLOB binary(16)` to keep Blob affinity;
+        // the value is a blob → BLOB on the wire.
+        assert_eq!(
+            sqlite_to_mysql_column_type(Some("BLOB binary(16)")),
+            ColumnType::MYSQL_TYPE_BLOB
+        );
+    }
+
+    #[test]
+    fn fidelity_decimal_anchored_real_is_double() {
+        // `decimal(10,2)` is anchored to REAL (core limitation), so the value
+        // comes back as a float → it MUST be DOUBLE, never NEWDECIMAL (opensrv
+        // would reject an `f64` written against NEWDECIMAL and drop the conn).
+        assert_eq!(
+            sqlite_to_mysql_column_type(Some("REAL decimal(10,2)")),
+            ColumnType::MYSQL_TYPE_DOUBLE
+        );
+    }
+
+    #[test]
+    fn fidelity_datetime_anchored_text_is_string() {
+        // `datetime` is stored as `TEXT datetime`; the value is a text string,
+        // so it must be a string type, NOT MYSQL_TYPE_DATETIME (a text value
+        // written against DATETIME is rejected by the binary protocol).
+        assert_eq!(
+            sqlite_to_mysql_column_type(Some("TEXT datetime")),
+            ColumnType::MYSQL_TYPE_VAR_STRING
+        );
+    }
+
+    #[test]
+    fn fidelity_json_is_json() {
+        // `json` (Numeric affinity, text value): refined to JSON, which the
+        // binary protocol accepts for a string payload.
+        assert_eq!(
+            sqlite_to_mysql_column_type(Some("json")),
+            ColumnType::MYSQL_TYPE_JSON
+        );
+    }
+
+    #[test]
+    fn fidelity_tinyint1_is_longlong() {
+        // `tinyint(1)` keeps Integer affinity; the value is an integer.
+        assert_eq!(
+            sqlite_to_mysql_column_type(Some("tinyint(1)")),
             ColumnType::MYSQL_TYPE_LONGLONG
         );
     }

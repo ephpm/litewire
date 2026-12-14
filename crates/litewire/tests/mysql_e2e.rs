@@ -3,6 +3,7 @@
 //! Starts a litewire MySQL frontend on a random port, connects with
 //! `mysql_async`, and exercises basic SQL operations through the full stack.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use mysql_async::prelude::*;
@@ -993,6 +994,228 @@ async fn begin_then_add_foreign_key_packet_keeps_enforcement() {
         .unwrap();
     let left: Vec<(i64,)> = conn.query("SELECT COUNT(*) FROM posts").await.unwrap();
     assert_eq!(left, vec![(0,)], "parent delete did not cascade");
+
+    drop(conn);
+}
+
+/// Faithful column-type reflection across every MySQL surface a client (and
+/// `mysqldump`) reads: `DESCRIBE`, `SHOW FULL COLUMNS`, `SHOW CREATE TABLE`
+/// and `information_schema.columns`. This is the CakePHP-UUID case and the
+/// wider type-fidelity matrix end to end over the real wire.
+///
+/// The storage affinity is proven unchanged (`typeof`) so the fidelity is a
+/// reflection-only overlay, never a change to how values are stored.
+#[tokio::test]
+async fn faithful_column_types_across_all_surfaces() {
+    init_tracing();
+    let port = free_port().await;
+    let _server = start_litewire(port).await;
+    let mut conn = connect(port).await;
+
+    conn.query_drop(
+        "CREATE TABLE grid (\
+         id char(36) NOT NULL, \
+         name varchar(255) NOT NULL, \
+         price decimal(10,2), \
+         qty decimal(10), \
+         flag tinyint(1), \
+         created datetime(6), \
+         payload json, \
+         bin binary(16), \
+         status enum('Alpha','Beta'), \
+         PRIMARY KEY (id))",
+    )
+    .await
+    .unwrap();
+    // Two secondary keys, created UNIQUE-then-plain, to pin SHOW CREATE key
+    // ordering (UNIQUE before KEY, stable across a replay).
+    conn.query_drop("CREATE UNIQUE INDEX uq_name ON grid (name)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE INDEX k_created ON grid (created)")
+        .await
+        .unwrap();
+
+    // The full-type (COLUMN_TYPE) a client should see per column. Note the
+    // mixed-case enum members (`'Alpha'`, not `'alpha'`) — the member list is
+    // case-sensitive data and must not be folded. The single-argument
+    // `decimal(10)` and fractional `datetime(6)` carry their precision.
+    let cols = [
+        "id", "name", "price", "qty", "flag", "created", "payload", "bin", "status",
+    ];
+    let expect_type = |col: &str| -> &'static str {
+        match col {
+            "id" => "char(36)",
+            "name" => "varchar(255)",
+            "price" => "decimal(10,2)",
+            "qty" => "decimal(10)",
+            "flag" => "tinyint(1)",
+            "created" => "datetime(6)",
+            "payload" => "json",
+            "bin" => "binary(16)",
+            "status" => "enum('Alpha','Beta')",
+            other => panic!("unexpected column {other}"),
+        }
+    };
+
+    // ── DESCRIBE grid (Field, Type) ────────────────────────────────────────
+    let described: HashMap<String, String> = conn
+        .query::<mysql_async::Row, _>("DESCRIBE grid")
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.get::<String, _>("Field").unwrap(),
+                r.get::<String, _>("Type").unwrap(),
+            )
+        })
+        .collect();
+    for col in cols {
+        assert_eq!(described[col], expect_type(col), "DESCRIBE Type for {col}");
+    }
+
+    // ── SHOW FULL COLUMNS FROM grid (Field, Type) ──────────────────────────
+    let full_cols: HashMap<String, String> = conn
+        .query::<mysql_async::Row, _>("SHOW FULL COLUMNS FROM grid")
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.get::<String, _>("Field").unwrap(),
+                r.get::<String, _>("Type").unwrap(),
+            )
+        })
+        .collect();
+    for col in cols {
+        assert_eq!(
+            full_cols[col],
+            expect_type(col),
+            "SHOW FULL COLUMNS Type for {col}"
+        );
+    }
+
+    // ── information_schema.columns (DATA_TYPE, COLUMN_TYPE, and the numeric /
+    //    character detail fields) ─────────────────────────────────────────
+    let is_rows: Vec<mysql_async::Row> = conn
+        .query(
+            "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, \
+             NUMERIC_PRECISION, NUMERIC_SCALE \
+             FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'grid'",
+        )
+        .await
+        .unwrap();
+    let mut seen = std::collections::HashSet::new();
+    for r in &is_rows {
+        let name: String = r.get("COLUMN_NAME").unwrap();
+        let data_type: String = r.get("DATA_TYPE").unwrap();
+        let column_type: String = r.get("COLUMN_TYPE").unwrap();
+        let char_max: Option<i64> = r.get("CHARACTER_MAXIMUM_LENGTH").unwrap();
+        let precision: Option<i64> = r.get("NUMERIC_PRECISION").unwrap();
+        let scale: Option<i64> = r.get("NUMERIC_SCALE").unwrap();
+        seen.insert(name.clone());
+
+        assert_eq!(column_type, expect_type(&name), "COLUMN_TYPE for {name}");
+        let expect_bare = match name.as_str() {
+            "id" => "char",
+            "name" => "varchar",
+            "price" | "qty" => "decimal",
+            "flag" => "tinyint",
+            "created" => "datetime",
+            "payload" => "json",
+            "bin" => "binary",
+            "status" => "enum",
+            _ => unreachable!(),
+        };
+        assert_eq!(data_type, expect_bare, "DATA_TYPE for {name}");
+
+        match name.as_str() {
+            "name" => assert_eq!(
+                char_max,
+                Some(255),
+                "CHARACTER_MAXIMUM_LENGTH for varchar(255)"
+            ),
+            "id" => assert_eq!(char_max, Some(36), "CHARACTER_MAXIMUM_LENGTH for char(36)"),
+            "price" => {
+                assert_eq!(precision, Some(10), "NUMERIC_PRECISION for decimal(10,2)");
+                assert_eq!(scale, Some(2), "NUMERIC_SCALE for decimal(10,2)");
+            }
+            // Single-argument decimal: precision from the overlay, scale 0.
+            "qty" => {
+                assert_eq!(precision, Some(10), "NUMERIC_PRECISION for decimal(10)");
+                assert_eq!(scale, Some(0), "NUMERIC_SCALE for decimal(10)");
+            }
+            _ => {}
+        }
+    }
+    for col in cols {
+        assert!(
+            seen.contains(col),
+            "information_schema.columns missing {col}"
+        );
+    }
+
+    // ── SHOW CREATE TABLE grid: valid MySQL DDL from the resolver ───────────
+    let create: Vec<mysql_async::Row> = conn.query("SHOW CREATE TABLE grid").await.unwrap();
+    let ddl: String = create[0].get::<String, _>(1).unwrap();
+    for needle in [
+        "CREATE TABLE `grid`",
+        "`id` char(36) NOT NULL",
+        "`name` varchar(255) NOT NULL",
+        // Nullable, no explicit default -> MySQL emits `DEFAULT NULL`.
+        "`price` decimal(10,2) DEFAULT NULL",
+        "`qty` decimal(10) DEFAULT NULL",
+        "`flag` tinyint(1)",
+        "`created` datetime(6)",
+        "`payload` json",
+        "`bin` binary(16)",
+        // Enum members keep their declared case.
+        "`status` enum('Alpha','Beta')",
+        "PRIMARY KEY (`id`)",
+        "UNIQUE KEY `uq_name` (`name`)",
+        "KEY `k_created` (`created`)",
+        "ENGINE=",
+        "DEFAULT CHARSET=",
+    ] {
+        assert!(
+            ddl.contains(needle),
+            "SHOW CREATE TABLE missing {needle:?}:\n{ddl}"
+        );
+    }
+    // Key order is stable and MySQL-shaped: UNIQUE KEY before plain KEY.
+    assert!(
+        ddl.find("UNIQUE KEY `uq_name`").unwrap() < ddl.find("KEY `k_created`").unwrap(),
+        "SHOW CREATE TABLE key order (UNIQUE before KEY):\n{ddl}"
+    );
+
+    // ── storage proof: the affinity is unchanged ──────────────────────────
+    conn.query_drop(
+        "INSERT INTO grid (id, name, price) \
+         VALUES ('11111111-1111-1111-1111-111111111111', 'x', 12)",
+    )
+    .await
+    .unwrap();
+    let id_storage: Vec<String> = conn
+        .query("SELECT typeof(id) FROM grid LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        id_storage,
+        vec!["text".to_string()],
+        "id must still store text"
+    );
+    // decimal keeps REAL affinity: an integer-valued insert reads back as real.
+    let price_storage: Vec<String> = conn
+        .query("SELECT typeof(price) FROM grid LIMIT 1")
+        .await
+        .unwrap();
+    assert_eq!(
+        price_storage,
+        vec!["real".to_string()],
+        "decimal must keep REAL affinity"
+    );
 
     drop(conn);
 }
