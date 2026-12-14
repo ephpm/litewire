@@ -52,6 +52,31 @@ the commit that merges this changelog.
 
 ### Added
 
+- **PostgreSQL connectability.** A stock PostgreSQL driver or ORM (Npgsql / EF
+  Core, pgjdbc, psycopg, SQLAlchemy, Rails) can now connect and introspect.
+  `SET <guc> [TO|=] ...` (`extra_float_digits`, `application_name`,
+  `client_min_messages`, `standard_conforming_strings`, `intervalstyle`,
+  `TIME ZONE`, `search_path`, `statement_timeout`, `client_encoding`, custom
+  dotted names), `RESET` and `DISCARD ALL` are accepted and recorded per
+  session; `SHOW <guc>` (including `SHOW TRANSACTION ISOLATION LEVEL`,
+  `SHOW TIME ZONE`) answers from that record or the built-in default;
+  `BEGIN ISOLATION LEVEL ... / READ ONLY / DEFERRABLE` is a plain `BEGIN`.
+  `SELECT version()` is now `PostgreSQL 15.0 (litewire)` on the PostgreSQL
+  wire (MySQL keeps `8.0.36-litewire`), and the startup `server_version`
+  parameter agrees with it. `pg_catalog` is emulated inside the client's own
+  query, like `information_schema` for MySQL: `pg_class`, `pg_namespace`,
+  `pg_attribute`, `pg_attrdef`, `pg_type` (real oids and array types),
+  `pg_index`, `pg_constraint` (primary/foreign keys), `pg_tables`, `pg_views`,
+  `pg_indexes`, `pg_database`, `pg_roles`/`pg_user`/`pg_authid`,
+  `pg_settings`, plus empty `pg_enum`/`pg_range`/`pg_description`/`pg_proc`/
+  `pg_extension`/`pg_inherits`/`pg_depend`/`pg_sequence`, and the built-ins
+  `format_type`, `pg_get_expr`, `pg_get_constraintdef`, `pg_get_indexdef`,
+  `x::regclass`, `current_schema()`, `current_database()`,
+  `current_setting()`, `obj_description()`/`col_description()` and
+  `pg_table_is_visible()`. Column types come from the type-fidelity resolver,
+  overlay first. `x::type` casts become `CAST(x AS type)`, `$n` placeholders
+  become `?n` throughout a statement, and `= ANY (ARRAY[..])` becomes `IN`.
+
 - `information_schema.key_column_usage`, `referential_constraints`, `table_constraints` (primary and foreign keys) and `check_constraints` (always empty) are emulated; foreign keys come from `pragma_foreign_key_list`, named `<table>_ibfk_<n>`. CakePHP 5 reads them when it describes a table and failed with 1064 before. `constraint_schema` and `referenced_table_schema` comparisons now fold like `table_schema`.
 
 - The `ALTER TABLE` and DML forms self-migrating PHP applications use (ephpm

@@ -72,7 +72,7 @@ pub(crate) fn sql_str(s: &str) -> String {
 ///
 /// A query that references this must join `_litewire_columns AS o`; the wire
 /// serving path ensures the overlay tables exist before running such SQL.
-const OVERLAY_TYPE: &str = "NULLIF(TRIM(COALESCE(o.declared_type, '')), '')";
+pub(crate) const OVERLAY_TYPE: &str = "NULLIF(TRIM(COALESCE(o.declared_type, '')), '')";
 
 /// The declared type recovered from the stored `pragma_table_info.type`
 /// (affinity anchor stripped), or `''` for a bare affinity / empty type.
@@ -107,7 +107,7 @@ const PRAGMA_EFFECTIVE_TYPE: &str = "(CASE \
 /// and backend-independent: `information_schema.columns`, `SHOW [FULL] COLUMNS`
 /// and `DESCRIBE` all build on it and so reflect faithfully on Turso, where the
 /// bare pragma would have reported `char` for `char(36)`.
-fn effective_type() -> String {
+pub(crate) fn effective_type() -> String {
     format!(
         "(CASE WHEN {OVERLAY_TYPE} IS NOT NULL THEN {OVERLAY_TYPE} ELSE {PRAGMA_EFFECTIVE_TYPE} END)"
     )
