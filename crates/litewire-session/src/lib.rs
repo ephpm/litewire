@@ -16,6 +16,7 @@
 pub mod error_map;
 mod user_locks;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use litewire_backend::user_lock::{UserLockOp, UserLockReply};
@@ -24,12 +25,22 @@ use litewire_translate::alter::ColumnRebuild;
 use litewire_translate::metadata::{
     DEFAULT_SQL_MODE, SessionVars, SetSqlMode, SqlModeValue, detect_set_sql_mode,
 };
+use litewire_translate::pg_guc::{self, GucStatement};
 use litewire_translate::user_locks::LockValue;
 use litewire_translate::{
     Dialect, StatementKind, TranslateCache, TranslateError, TranslateResult,
     calc_found_rows_count_sql, classify, connection_id_select_column, found_rows_select_column,
     translate_cached,
 };
+
+/// What [`Session::apply_guc`] did with a PostgreSQL parameter statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GucEffect {
+    /// `SET` / `RESET` / `DISCARD`: applied to the session; nothing to run.
+    Applied,
+    /// `SHOW`: the one-row `SELECT` that answers it.
+    Show(String),
+}
 
 /// MySQL `ER_PARSE_ERROR` (SQLSTATE 42000) -- what translation failures map
 /// to at the MySQL wire layer, exposed here so embedders can report the same
@@ -228,6 +239,11 @@ pub struct Session {
     /// Recorded, not enforced: see [`litewire_translate::metadata::DEFAULT_SQL_MODE`].
     sql_mode: Option<String>,
 
+    /// PostgreSQL run-time parameters set by `SET <guc> ...`, keyed by
+    /// lower-cased name, read back by `SHOW <guc>`. Recorded, not enforced.
+    /// Empty (and unused) for other dialects. See [`Session::apply_guc`].
+    gucs: HashMap<String, String>,
+
     /// True while [`Session::run_batch_atomically`] holds the `litewire_ddl`
     /// savepoint around a DDL and its overlay writes. A nested
     /// [`Session::rebuild_table`] reads it to choose a savepoint over `BEGIN`
@@ -270,6 +286,7 @@ impl Session {
             found_rows: 0,
             user_locks_held: false,
             sql_mode: None,
+            gucs: HashMap::new(),
             in_managed_savepoint: false,
             overlay_ready: false,
             dialect,
@@ -455,6 +472,17 @@ impl Session {
             return self.set_sql_mode(&set, params).await;
         }
 
+        // PostgreSQL `SET <guc>` is recorded and `SHOW <guc>` answered from
+        // the record (see [`Session::apply_guc`]).
+        if self.dialect == Dialect::PostgreSQL
+            && let Some(effect) = self.apply_guc(sql)
+        {
+            return match effect {
+                GucEffect::Applied => Ok(SessionResult::Ok(self.ok(0, 0, true))),
+                GucEffect::Show(select) => Box::pin(self.query(&select, &[])).await,
+            };
+        }
+
         // A bare `SELECT FOUND_ROWS()` is answered from session state and
         // never reaches the backend (see [`Session::found_rows`]).
         if let Some(column) = found_rows_select_column(sql, self.dialect) {
@@ -539,6 +567,66 @@ impl Session {
         statements: &[String],
     ) -> Result<Vec<ExecuteResult>, BackendError> {
         self.conn.exec_batch(statements).await
+    }
+
+    /// The value PostgreSQL parameter `name` currently holds on this session:
+    /// what `SET` last recorded, else its built-in default. `None` for a name
+    /// that is neither set nor built in.
+    #[must_use]
+    pub fn guc(&self, name: &str) -> Option<&str> {
+        let key = name.to_ascii_lowercase();
+        self.gucs
+            .get(&key)
+            .map(String::as_str)
+            .or_else(|| pg_guc::lookup(&key).map(|g| g.default))
+    }
+
+    /// Handle `sql` if it is a single PostgreSQL parameter statement
+    /// (`SET <guc> TO ...`, `SET TIME ZONE ...`, `RESET`, `DISCARD ALL`,
+    /// `SHOW <guc>`); `None` for anything else.
+    ///
+    /// `SET` records the value (`DEFAULT` / `RESET` forget it) and changes
+    /// nothing in the backend -- SQLite has no such parameters, and a driver
+    /// only needs the statement accepted and the value readable. `SHOW` yields
+    /// the `SELECT` that answers it from the record, or from the built-in
+    /// default.
+    ///
+    /// Wire frontends that execute through [`Session::conn`] rather than
+    /// [`Session::query`] call this directly before translating.
+    pub fn apply_guc(&mut self, sql: &str) -> Option<GucEffect> {
+        let stmt = pg_guc::parse(sql)?;
+        let effect = self.guc_effect(&stmt)?;
+        match stmt {
+            GucStatement::Set { name, value } => match value {
+                Some(v) => {
+                    self.gucs.insert(name, v);
+                }
+                None => {
+                    self.gucs.remove(&name);
+                }
+            },
+            GucStatement::ResetAll => self.gucs.clear(),
+            GucStatement::Ignored | GucStatement::Show { .. } => {}
+        }
+        Some(effect)
+    }
+
+    /// What [`Session::apply_guc`] would answer for `sql`, without changing the
+    /// session. A wire frontend classifies at Parse/Describe time with this, so
+    /// a prepared-but-never-executed `SET` does not take effect.
+    #[must_use]
+    pub fn peek_guc(&self, sql: &str) -> Option<GucEffect> {
+        self.guc_effect(&pg_guc::parse(sql)?)
+    }
+
+    fn guc_effect(&self, stmt: &GucStatement) -> Option<GucEffect> {
+        match stmt {
+            GucStatement::Show { name } => {
+                let recorded = self.gucs.get(name).map(String::as_str);
+                pg_guc::show_sql(name, recorded).map(GucEffect::Show)
+            }
+            _ => Some(GucEffect::Applied),
+        }
     }
 
     /// The session `sql_mode`: what `SELECT @@sql_mode` reports. Empty
@@ -1288,6 +1376,66 @@ mod tests {
         async fn describe_columns(&self, _sql: &str) -> Result<Vec<Column>, BackendError> {
             Ok(vec![])
         }
+    }
+
+    // ── PostgreSQL parameters ──────────────────────────────────────────────
+
+    async fn pg_session() -> Session {
+        let backend = Arc::new(Rusqlite::memory().unwrap()) as SharedBackend;
+        let conn = backend.connect().await.unwrap();
+        Session::new(conn, Dialect::PostgreSQL)
+    }
+
+    #[tokio::test]
+    async fn pg_set_is_recorded_and_show_reads_it_back() {
+        let mut s = pg_session().await;
+        assert_eq!(s.guc("TimeZone"), Some("UTC"), "built-in default");
+        assert_eq!(s.guc("nope"), None);
+
+        assert!(ok(s.query("SET TIME ZONE 'Asia/Tokyo'", &[]).await.unwrap()).noop);
+        assert_eq!(s.guc("timezone"), Some("Asia/Tokyo"));
+        let rs = rows(s.query("SHOW TIME ZONE", &[]).await.unwrap());
+        assert_eq!(rs.columns[0].name, "TimeZone");
+        assert_eq!(rs.rows, vec![vec![Value::Text("Asia/Tokyo".into())]]);
+
+        // Custom (dotted) settings are kept too.
+        ok(s.query("SET myapp.tenant = 'acme'", &[]).await.unwrap());
+        assert_eq!(s.guc("myapp.tenant"), Some("acme"));
+
+        // RESET / DEFAULT forget the value, RESET ALL forgets everything.
+        ok(s.query("SET TIME ZONE DEFAULT", &[]).await.unwrap());
+        assert_eq!(s.guc("timezone"), Some("UTC"));
+        ok(s.query("SET application_name = 'a'", &[]).await.unwrap());
+        ok(s.query("RESET ALL", &[]).await.unwrap());
+        assert_eq!(s.guc("application_name"), Some(""));
+        assert_eq!(s.guc("myapp.tenant"), None);
+    }
+
+    #[tokio::test]
+    async fn pg_apply_guc_ignores_everything_else() {
+        let mut s = pg_session().await;
+        assert!(s.apply_guc("SELECT 1").is_none());
+        assert!(s.apply_guc("SHOW TABLES").is_none());
+        assert!(s.apply_guc("SET @x = 1").is_none());
+        assert_eq!(
+            s.apply_guc("SHOW server_version"),
+            Some(GucEffect::Show(
+                "SELECT '15.0 (litewire)' AS \"server_version\"".to_string()
+            ))
+        );
+        assert_eq!(
+            s.apply_guc("SET extra_float_digits = 3"),
+            Some(GucEffect::Applied)
+        );
+    }
+
+    #[tokio::test]
+    async fn mysql_session_does_not_claim_postgres_parameters() {
+        // `SET x = 1` on the MySQL dialect is MySQL's, not a PostgreSQL GUC.
+        let mut s = memory_session().await;
+        assert!(s.guc("timezone").is_some()); // the table is dialect-neutral...
+        let _ = s.query("SET @a = 1", &[]).await;
+        assert!(s.gucs.is_empty()); // ...but a MySQL session never records into it
     }
 
     // ── Noop path ──────────────────────────────────────────────────────────

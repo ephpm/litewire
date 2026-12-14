@@ -2,11 +2,11 @@
 //!
 //! Handles MySQL's `SHOW TABLES`, `SHOW COLUMNS`, `SHOW INDEX`,
 //! `SHOW CREATE TABLE`, `SHOW DATABASES` and `DESCRIBE`, `SELECT @@var`
-//! system-variable reads, and the PostgreSQL/T-SQL catalog shortcuts
-//! (`pg_catalog`, `sys.tables`, `sp_tables`). `information_schema` is not
-//! handled here: the translator substitutes an emulation for the
-//! `information_schema` table inside the client's own query (see
-//! [`crate::catalog`]), so the client's projection and predicates apply.
+//! system-variable reads, and the T-SQL catalog shortcuts (`sys.tables`,
+//! `sp_tables`). `information_schema` and `pg_catalog` are not handled here:
+//! the translator substitutes an emulation for each such table inside the
+//! client's own query (see [`crate::catalog`] and [`crate::pg_catalog`]), so
+//! the client's projection and predicates apply.
 //!
 //! # `SHOW` filters are applied, or the statement fails
 //!
@@ -73,10 +73,6 @@ pub enum MetadataQuery {
     /// variables, answered with constants (and, for `sql_mode`, the
     /// session's value; see [`SessionVars`]).
     SystemVariables { variables: Vec<SystemVariable> },
-    /// `SELECT ... FROM pg_catalog.pg_tables` or similar.
-    PgCatalogTables,
-    /// `SELECT ... FROM pg_catalog.pg_columns` or `pg_attribute` for a table.
-    PgCatalogColumns { table: String },
     /// `SELECT ... FROM sys.tables` (T-SQL).
     SysTables,
     /// `SELECT ... FROM sys.columns` (T-SQL) for a table.
@@ -252,18 +248,6 @@ impl MetadataQuery {
                     .collect();
                 format!("SELECT {}", cols.join(", "))
             }
-            Self::PgCatalogTables => {
-                "SELECT name AS tablename, 'main' AS schemaname FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_litewire\\_%' ESCAPE '\\' ORDER BY name".into()
-            }
-            Self::PgCatalogColumns { table } => {
-                format!(
-                    "SELECT '{table}' AS table_name, name AS column_name, \
-                     type AS data_type, \
-                     CASE WHEN \"notnull\" = 1 THEN 'NO' ELSE 'YES' END AS is_nullable, \
-                     dflt_value AS column_default \
-                     FROM pragma_table_info('{table}') ORDER BY cid"
-                )
-            }
             Self::SysTables => {
                 "SELECT name, 'U' AS type FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_litewire\\_%' ESCAPE '\\' ORDER BY name".into()
             }
@@ -338,17 +322,9 @@ pub fn detect_metadata_query(
         return Ok(Some(MetadataQuery::SystemVariables { variables }));
     }
 
-    // pg_catalog queries.
-    if upper.contains("PG_CATALOG.PG_TABLES") || upper.contains("PG_CATALOG.PG_CLASS") {
-        return Ok(Some(MetadataQuery::PgCatalogTables));
-    }
-    if upper.contains("PG_CATALOG.PG_ATTRIBUTE") {
-        let table_filter = extract_where_value_original(trimmed, "TABLE_NAME")
-            .or_else(|| extract_where_value_original(trimmed, "ATTRELID"));
-        return Ok(Some(MetadataQuery::PgCatalogColumns {
-            table: table_filter.unwrap_or_default(),
-        }));
-    }
+    // `pg_catalog` is not handled here: the translator substitutes an
+    // emulation for each `pg_catalog` relation inside the client's own query
+    // (see [`crate::pg_catalog`]), so its projection and predicates apply.
 
     // T-SQL sys.tables / sys.columns.
     if upper.contains("SYS.TABLES") || upper.contains("SYSOBJECTS") {
@@ -1843,25 +1819,18 @@ mod tests {
 
     // ── pg_catalog / sys.* / sp_* ───────────────────────────────────────────
 
+    /// `pg_catalog` is substituted inside the query by `crate::pg_catalog`, not
+    /// answered by a fixed metadata result.
     #[test]
-    fn detect_pg_catalog() {
+    fn pg_catalog_is_not_a_fixed_metadata_query() {
         for sql in [
             "SELECT * FROM pg_catalog.pg_tables",
             "SELECT * FROM pg_catalog.pg_class WHERE relkind = 'r'",
+            "SELECT * FROM pg_catalog.pg_attribute WHERE attrelid = 1",
         ] {
             let q = detect_metadata_query(sql, Dialect::PostgreSQL).unwrap();
-            assert!(
-                matches!(q, Some(MetadataQuery::PgCatalogTables)),
-                "got: {q:?}"
-            );
+            assert!(q.is_none(), "got: {q:?}");
         }
-        let sql = MetadataQuery::PgCatalogTables.to_sqlite_sql();
-        assert!(sql.contains("tablename"), "got: {sql}");
-        let sql = MetadataQuery::PgCatalogColumns {
-            table: "users".into(),
-        }
-        .to_sqlite_sql();
-        assert!(sql.contains("pragma_table_info"), "got: {sql}");
     }
 
     #[test]
@@ -1884,21 +1853,5 @@ mod tests {
             matches!(q, Some(MetadataQuery::SysColumns { .. })),
             "got: {q:?}"
         );
-    }
-
-    /// pg_catalog column path (`pg_attribute`) interpolates a sanitized name.
-    #[test]
-    fn pg_catalog_columns_injection_safe() {
-        let q = detect_metadata_query(
-            "SELECT * FROM PG_CATALOG.PG_ATTRIBUTE \
-             WHERE TABLE_NAME = 'users''; DROP TABLE x; --'",
-            Dialect::PostgreSQL,
-        )
-        .unwrap();
-        if let Some(MetadataQuery::PgCatalogColumns { table }) = &q
-            && !table.is_empty()
-        {
-            assert_single_statement(&q.as_ref().unwrap().to_sqlite_sql());
-        }
     }
 }

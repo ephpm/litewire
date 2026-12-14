@@ -14,6 +14,8 @@ pub mod metadata;
 pub mod mysql;
 pub(crate) mod mysql_compat;
 pub mod overlay;
+pub mod pg_catalog;
+pub mod pg_guc;
 pub mod postgres;
 pub mod tds;
 pub mod types;
@@ -117,6 +119,28 @@ pub fn translate(sql: &str, dialect: Dialect) -> Result<Vec<TranslateResult>, Tr
         }
         None => sql,
     };
+
+    // PostgreSQL run-time parameters (`SET <guc> ...`, `RESET`, `SHOW <guc>`).
+    // A driver sends a handful of these at connect time; SQLite has none, so
+    // `SET` is a no-op and `SHOW` a one-row answer (see [`pg_guc`]). A batch
+    // that mixes them with other statements is split so each is handled on
+    // its own merits.
+    if dialect == Dialect::PostgreSQL {
+        if let Some(parts) = pg_guc::split_mixed_batch(sql) {
+            let mut out = Vec::with_capacity(parts.len());
+            for part in parts {
+                out.extend(translate(part, dialect)?);
+            }
+            return Ok(out);
+        }
+        if let Some(stmt) = pg_guc::parse(sql) {
+            return Ok(vec![match stmt {
+                pg_guc::GucStatement::Show { name } => pg_guc::show_sql(&name, None)
+                    .map_or(TranslateResult::Noop, TranslateResult::Sql),
+                _ => TranslateResult::Noop,
+            }]);
+        }
+    }
 
     // Check for metadata queries first (before parsing -- some are not valid SQL).
     if let Some(meta) = metadata::detect_metadata_query(sql, dialect)? {
@@ -261,11 +285,16 @@ pub fn translate(sql: &str, dialect: Dialect) -> Result<Vec<TranslateResult>, Tr
     for mut stmt in statements {
         // `information_schema.<t>` -> emulation subquery, inside the
         // client's own statement (see `catalog`).
-        let catalog_tables = if check_catalog {
+        let mut catalog_tables = if check_catalog {
             catalog::substitute_information_schema(&mut stmt)?
         } else {
             Vec::new()
         };
+        // PostgreSQL: `pg_catalog` relations and built-ins (`format_type`,
+        // `::regclass`, `version()`, ...) the same way, plus `x::t` casts.
+        if dialect == Dialect::PostgreSQL {
+            catalog_tables.extend(pg_catalog::rewrite(&mut stmt)?);
+        }
         // Type-fidelity overlay maintenance (design §5.2/§6.2), read from the
         // statement *before* it is rewritten (declared types and column
         // options are still intact). These run as part of the same
@@ -578,6 +607,20 @@ fn rewrite_transaction_statement(sql: &str) -> Option<String> {
     if upper == "BEGIN WORK" {
         return Some("BEGIN".to_string());
     }
+    // PostgreSQL `BEGIN [TRANSACTION|WORK] <modes>`: `ISOLATION LEVEL ...`,
+    // `READ ONLY|WRITE`, `[NOT] DEFERRABLE`. SQLite's `BEGIN` takes none of
+    // them (its own `DEFERRED|IMMEDIATE|EXCLUSIVE` pass through untouched), and
+    // it already runs serializable.
+    if let Some(rest) = upper.strip_prefix("BEGIN ") {
+        let rest = rest.trim_start();
+        let rest = rest
+            .strip_prefix("TRANSACTION")
+            .or_else(|| rest.strip_prefix("WORK"))
+            .map_or(rest, str::trim_start);
+        if is_begin_modes(rest) {
+            return Some("BEGIN".to_string());
+        }
+    }
     if upper == "BEGIN TRANSACTION" || upper.starts_with("BEGIN TRANSACTION ") {
         return Some("BEGIN".to_string());
     }
@@ -619,6 +662,38 @@ fn rewrite_transaction_statement(sql: &str) -> Option<String> {
     }
 
     None
+}
+
+/// Is `rest` (upper-cased, whitespace-trimmed) a non-empty list of PostgreSQL
+/// transaction modes -- `ISOLATION LEVEL {READ COMMITTED | READ UNCOMMITTED |
+/// REPEATABLE READ | SERIALIZABLE}`, `READ ONLY`, `READ WRITE`, `[NOT]
+/// DEFERRABLE` -- separated by whitespace or commas?
+fn is_begin_modes(rest: &str) -> bool {
+    let words: Vec<&str> = rest
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut i = 0;
+    let mut any = false;
+    while i < words.len() {
+        match words[i..] {
+            ["ISOLATION", "LEVEL", "SERIALIZABLE", ..] => i += 3,
+            [
+                "ISOLATION",
+                "LEVEL",
+                "READ",
+                "COMMITTED" | "UNCOMMITTED",
+                ..,
+            ]
+            | ["ISOLATION", "LEVEL", "REPEATABLE", "READ", ..] => i += 4,
+            ["READ", "ONLY" | "WRITE", ..] => i += 2,
+            ["NOT", "DEFERRABLE", ..] => i += 2,
+            ["DEFERRABLE", ..] => i += 1,
+            _ => return false,
+        }
+        any = true;
+    }
+    any
 }
 
 /// Check if a SQL statement is a no-op for SQLite.
@@ -1218,6 +1293,103 @@ mod tests {
         assert_eq!(expect_sql("START TRANSACTION", Dialect::MySQL), "BEGIN");
         assert_eq!(expect_sql("start transaction", Dialect::MySQL), "BEGIN");
         assert_eq!(expect_sql("START TRANSACTION;", Dialect::MySQL), "BEGIN");
+    }
+
+    #[test]
+    fn postgres_begin_modes_become_begin() {
+        for sql in [
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "BEGIN ISOLATION LEVEL READ COMMITTED",
+            "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            "begin transaction isolation level read uncommitted",
+            "BEGIN WORK ISOLATION LEVEL SERIALIZABLE",
+            "BEGIN READ ONLY",
+            "BEGIN READ WRITE;",
+            "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, NOT DEFERRABLE",
+            "BEGIN TRANSACTION READ ONLY DEFERRABLE",
+        ] {
+            assert_eq!(expect_sql(sql, Dialect::PostgreSQL), "BEGIN", "{sql}");
+        }
+    }
+
+    #[test]
+    fn sqlite_begin_forms_are_untouched() {
+        // SQLite's own `BEGIN IMMEDIATE|EXCLUSIVE|DEFERRED` are not PostgreSQL
+        // transaction modes and must not be folded into a plain `BEGIN`.
+        for sql in ["BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "BEGIN DEFERRED"] {
+            assert_eq!(rewrite_transaction_statement(sql), None, "{sql}");
+        }
+        // A bogus mode list is not swallowed as a plain BEGIN.
+        assert!(translate("BEGIN ISOLATION LEVEL BANANA", Dialect::PostgreSQL).is_err());
+    }
+
+    #[test]
+    fn postgres_set_statements_are_noops() {
+        for sql in [
+            "SET extra_float_digits = 3",
+            "SET application_name = 'x'",
+            "SET client_min_messages TO warning",
+            "SET standard_conforming_strings = on",
+            "SET intervalstyle = iso_8601",
+            "SET TIME ZONE 'UTC'",
+            "SET search_path TO public",
+            "SET statement_timeout = 0",
+            "SET client_encoding TO 'UTF8'",
+            "RESET ALL",
+            "DISCARD ALL",
+        ] {
+            let results = translate(sql, Dialect::PostgreSQL).unwrap();
+            assert_eq!(results.len(), 1, "{sql}");
+            assert!(matches!(results[0], TranslateResult::Noop), "{sql}");
+        }
+    }
+
+    #[test]
+    fn postgres_show_is_a_one_row_select() {
+        assert_eq!(
+            expect_sql("SHOW standard_conforming_strings", Dialect::PostgreSQL),
+            "SELECT 'on' AS \"standard_conforming_strings\""
+        );
+        assert_eq!(
+            expect_sql("SHOW server_version", Dialect::PostgreSQL),
+            "SELECT '15.0 (litewire)' AS \"server_version\""
+        );
+        assert_eq!(
+            expect_sql("SHOW TRANSACTION ISOLATION LEVEL", Dialect::PostgreSQL),
+            "SELECT 'serializable' AS \"transaction_isolation\""
+        );
+        assert_eq!(
+            expect_sql("SHOW TIME ZONE", Dialect::PostgreSQL),
+            "SELECT 'UTC' AS \"TimeZone\""
+        );
+        // MySQL's grammar is untouched.
+        let r = translate("SHOW TABLES", Dialect::PostgreSQL).unwrap();
+        assert!(matches!(r[0], TranslateResult::Metadata(_)));
+    }
+
+    #[test]
+    fn postgres_batches_with_set_are_split() {
+        let results = translate(
+            "SET extra_float_digits = 3; SELECT 1; SET TIME ZONE 'UTC'",
+            Dialect::PostgreSQL,
+        )
+        .unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(matches!(results[0], TranslateResult::Noop));
+        assert!(matches!(&results[1], TranslateResult::Sql(s) if s.contains("SELECT 1")));
+        assert!(matches!(results[2], TranslateResult::Noop));
+        // `SET` must not swallow what follows it.
+        let r = translate("SET a = 1; DROP TABLE t", Dialect::PostgreSQL).unwrap();
+        assert_eq!(r.len(), 2);
+        assert!(matches!(&r[1], TranslateResult::Sql(s) if s.starts_with("DROP TABLE")));
+    }
+
+    #[test]
+    fn version_is_per_dialect() {
+        let pg = expect_sql("SELECT version()", Dialect::PostgreSQL);
+        assert!(pg.contains("PostgreSQL 15.0"), "{pg}");
+        let my = expect_sql("SELECT VERSION()", Dialect::MySQL);
+        assert!(my.contains("8.0.36-litewire"), "{my}");
     }
 
     #[test]

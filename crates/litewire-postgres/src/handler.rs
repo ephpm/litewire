@@ -20,8 +20,8 @@ use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
 use tracing::{debug, warn};
 
-use litewire_backend::{BackendError, SharedBackend, Value};
-use litewire_session::{Session, SessionError};
+use litewire_backend::{BackendError, Column, SharedBackend, Value};
+use litewire_session::{GucEffect, Session, SessionError};
 use litewire_translate::{self, Dialect, StatementKind, TranslateCache, TranslateResult, classify};
 
 use crate::error_map;
@@ -74,8 +74,33 @@ impl PostgresHandler {
         })
     }
 
+    /// Handle `query` if it is a PostgreSQL parameter statement (`SET <guc>`,
+    /// `RESET`, `SHOW <guc>`): `SET` is recorded on the session and answered
+    /// with `SET`; `SHOW` becomes the one-row `SELECT` that reads the record.
+    /// `None` for any other statement. With `apply` false (Parse/Describe) the
+    /// statement is only classified, so one that is never executed has no
+    /// effect.
+    async fn guc_statement(&self, query: &str, apply: bool) -> Option<GucEffect> {
+        // Cheap reject: every parameter statement starts with one of these.
+        let head = query.trim_start().get(..4)?.to_ascii_uppercase();
+        if !matches!(head.as_str(), "SET " | "SHOW" | "RESE" | "DISC" | "DEAL") {
+            return None;
+        }
+        let mut session = self.session.lock().await;
+        if apply {
+            session.apply_guc(query)
+        } else {
+            session.peek_guc(query)
+        }
+    }
+
     /// Translate SQL from PostgreSQL dialect to SQLite and classify it.
-    fn translate_sql(&self, query: &str) -> Result<(String, StatementKind), String> {
+    async fn translate_sql(&self, query: &str) -> Result<(String, StatementKind), String> {
+        match self.guc_statement(query, false).await {
+            Some(GucEffect::Applied) => return Ok((String::new(), StatementKind::Other)),
+            Some(GucEffect::Show(select)) => return Ok((select, StatementKind::Query)),
+            None => {}
+        }
         let translated =
             litewire_translate::translate_cached(&self.translate_cache, query, Dialect::PostgreSQL)
                 .map_err(|e| e.to_string())?;
@@ -138,21 +163,13 @@ impl PostgresHandler {
         // Build field info, inferring types from declared type first,
         // then falling back to the first row's actual values for expressions
         // without a declared type (e.g. `SELECT 1 + 2`).
+        let catalog = is_catalog_query(sql);
         let fields: Vec<FieldInfo> = rs
             .columns
             .iter()
             .enumerate()
             .map(|(idx, col)| {
-                let pg_type = if col.decltype.is_some() {
-                    sqlite_to_pg_type(col.decltype.as_deref())
-                } else {
-                    // Infer from the first row's actual value.
-                    rs.rows
-                        .first()
-                        .and_then(|row| row.get(idx))
-                        .map(value_to_pg_type)
-                        .unwrap_or(Type::TEXT)
-                };
+                let pg_type = column_pg_type(catalog, col, &rs.rows, idx);
                 FieldInfo::new(
                     col.name.clone(),
                     None,
@@ -284,7 +301,11 @@ impl PostgresHandler {
             }
         };
 
-        let has_untyped = cols.iter().any(|c| c.decltype.is_none());
+        // A catalog query's columns are derived-table expressions whose
+        // declared type is not trustworthy (Turso reports `bytea` for them), so
+        // it always takes the probe path and infers from the data.
+        let catalog = is_catalog_query(sql);
+        let has_untyped = catalog || cols.iter().any(|c| c.decltype.is_none());
         if !has_untyped {
             return Ok(cols
                 .iter()
@@ -308,7 +329,12 @@ impl PostgresHandler {
             if needs_overlay && session.ensure_overlay().await.is_err() {
                 return Ok(vec![]);
             }
-            session.conn.query(&probe, &[]).await
+            // The statement may carry `?n` placeholders (a bound `$1`); the
+            // probe only wants the result shape, so bind NULL to each, or the
+            // backend rejects the unbound statement and Describe returns no
+            // columns at all.
+            let nulls = vec![Value::Null; placeholder_count(&probe)];
+            session.conn.query(&probe, &nulls).await
         };
         match probe_result {
             Ok(rs) => Ok(rs
@@ -316,26 +342,93 @@ impl PostgresHandler {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let pg_type = if col.decltype.is_some() {
-                        sqlite_to_pg_type(col.decltype.as_deref())
-                    } else {
-                        rs.rows
-                            .first()
-                            .and_then(|row| row.get(idx))
-                            .map(value_to_pg_type)
-                            .unwrap_or(Type::TEXT)
-                    };
                     FieldInfo::new(
                         col.name.clone(),
                         None,
                         None,
-                        pg_type,
+                        column_pg_type(catalog, col, &rs.rows, idx),
                         format.format_for(idx),
                     )
                 })
                 .collect()),
             Err(_) => Ok(vec![]),
         }
+    }
+}
+
+/// How many parameters `sql` takes: the highest `?N` index, or the number of
+/// bare `?`, outside string literals and quoted identifiers.
+fn placeholder_count(sql: &str) -> usize {
+    let bytes = sql.as_bytes();
+    let (mut max_n, mut bare, mut i) = (0usize, 0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+            }
+            b'?' => {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    max_n = max_n.max(sql[start..j].parse().unwrap_or(0));
+                } else {
+                    bare += 1;
+                }
+                i = j.max(i + 1) - 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    max_n.max(bare)
+}
+
+/// Does `sql` read an emulated `pg_catalog` relation (see
+/// [`litewire_translate::pg_catalog`])?
+fn is_catalog_query(sql: &str) -> bool {
+    sql.contains(litewire_translate::pg_catalog::CATALOG_MARKER)
+}
+
+/// Is `name` a boolean-valued `pg_catalog` column? SQLite holds booleans as
+/// `0`/`1` and the derived-table columns carry no declared type, so these are
+/// sent as `bool` -- what a driver reading `attnotnull` or `indisunique`
+/// expects -- instead of `int8`.
+fn is_catalog_bool(name: &str) -> bool {
+    litewire_translate::pg_catalog::bool_columns()
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// The wire type of result column `idx`.
+///
+/// An ordinary column uses its declared type, else the first row's value (an
+/// expression such as `SELECT 1 + 2` has none). A `pg_catalog` column is a
+/// derived-table expression: its declared type is not trustworthy (Turso
+/// reports `bytea` for it), so it is `bool` if it is a known boolean column
+/// and otherwise typed from the first non-`NULL` value in the column.
+fn column_pg_type(catalog: bool, col: &Column, rows: &[Vec<Value>], idx: usize) -> Type {
+    if catalog {
+        if is_catalog_bool(&col.name) {
+            return Type::BOOL;
+        }
+        return rows
+            .iter()
+            .filter_map(|row| row.get(idx))
+            .find(|v| !matches!(v, Value::Null))
+            .map_or(Type::TEXT, value_to_pg_type);
+    }
+    if col.decltype.is_some() {
+        sqlite_to_pg_type(col.decltype.as_deref())
+    } else {
+        rows.first()
+            .and_then(|row| row.get(idx))
+            .map_or(Type::TEXT, value_to_pg_type)
     }
 }
 
@@ -502,6 +595,45 @@ impl SimpleQueryHandler for PostgresHandler {
     {
         debug!(sql = %query, "PG simple query");
 
+        let mut responses = Vec::new();
+
+        // A batch mixing parameter statements with others
+        // (`SET a = 1; SELECT ...`) is handled statement by statement so each
+        // `SET` is recorded; anything else is one part.
+        let parts =
+            litewire_translate::pg_guc::split_mixed_batch(query).unwrap_or_else(|| vec![query]);
+
+        for part in parts {
+            match self.guc_statement(part, true).await {
+                Some(GucEffect::Applied) => {
+                    responses.push(Response::Execution(Tag::new("SET")));
+                    continue;
+                }
+                Some(GucEffect::Show(select)) => {
+                    responses.push(self.exec_query(&select, &[], &Format::UnifiedText).await?);
+                    continue;
+                }
+                None => {}
+            }
+            self.run_simple_part(part, &mut responses).await?;
+        }
+
+        if responses.is_empty() {
+            responses.push(Response::Execution(Tag::new("OK")));
+        }
+
+        Ok(responses)
+    }
+}
+
+impl PostgresHandler {
+    /// Translate and run one simple-protocol statement (or a multi-statement
+    /// string that is not a parameter statement), appending its responses.
+    async fn run_simple_part<'a>(
+        &self,
+        query: &str,
+        responses: &mut Vec<Response<'a>>,
+    ) -> PgWireResult<()> {
         let translated =
             litewire_translate::translate_cached(&self.translate_cache, query, Dialect::PostgreSQL)
                 .map_err(|e| {
@@ -512,8 +644,6 @@ impl SimpleQueryHandler for PostgresHandler {
                     }
                     pg_error(&e.to_string())
                 })?;
-
-        let mut responses = Vec::new();
 
         for result in translated.iter() {
             let resp = match result {
@@ -538,12 +668,7 @@ impl SimpleQueryHandler for PostgresHandler {
             };
             responses.push(resp);
         }
-
-        if responses.is_empty() {
-            responses.push(Response::Execution(Tag::new("OK")));
-        }
-
-        Ok(responses)
+        Ok(())
     }
 }
 
@@ -568,7 +693,9 @@ impl ExtendedQueryHandler for PostgresHandler {
         let query = &portal.statement.statement;
         debug!(sql = %query, "PG extended query execute");
 
-        let (sqlite_sql, _kind) = self.translate_sql(query).map_err(|e| pg_error(&e))?;
+        // Execute is where a `SET` takes effect (Parse/Describe only classify).
+        let _ = self.guc_statement(query, true).await;
+        let (sqlite_sql, _kind) = self.translate_sql(query).await.map_err(|e| pg_error(&e))?;
 
         if sqlite_sql.is_empty() {
             return Ok(Response::Execution(Tag::new("OK")));
@@ -589,6 +716,7 @@ impl ExtendedQueryHandler for PostgresHandler {
     {
         let (sqlite_sql, kind) = self
             .translate_sql(&stmt.statement)
+            .await
             .map_err(|e| pg_error(&e))?;
 
         let param_types = stmt.parameter_types.clone();
@@ -613,6 +741,7 @@ impl ExtendedQueryHandler for PostgresHandler {
     {
         let (sqlite_sql, kind) = self
             .translate_sql(&portal.statement.statement)
+            .await
             .map_err(|e| pg_error(&e))?;
 
         if kind == StatementKind::Query && !sqlite_sql.is_empty() {

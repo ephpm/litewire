@@ -87,7 +87,7 @@ fn faithful_pg(dt: &DataType) -> Option<String> {
 
 /// Collapse a PostgreSQL type to its SQLite storage affinity (pre-fidelity
 /// behaviour; the `affinity` policy and non-preserved types fall back here).
-fn collapse_data_type(dt: &DataType) -> DataType {
+pub(crate) fn collapse_data_type(dt: &DataType) -> DataType {
     match dt {
         DataType::SmallInt(_) | DataType::Int(_) | DataType::BigInt(_) | DataType::Integer(_) => {
             DataType::Integer(None)

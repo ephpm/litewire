@@ -6,6 +6,7 @@
 
 mod error_map;
 mod handler;
+mod startup;
 mod types;
 
 use std::net::SocketAddr;
@@ -15,13 +16,13 @@ use litewire_backend::{ConnectionLimiter, SharedBackend};
 use litewire_translate::TranslateCache;
 use pgwire::api::NoopErrorHandler;
 use pgwire::api::PgWireServerHandlers;
-use pgwire::api::auth::noop::NoopStartupHandler;
 use pgwire::api::copy::NoopCopyHandler;
 use pgwire::tokio::process_socket;
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
 use handler::PostgresHandler;
+use startup::LiteWireStartupHandler;
 
 /// Configuration for the PostgreSQL wire protocol frontend.
 #[derive(Clone, Debug)]
@@ -141,11 +142,6 @@ impl PostgresFrontend {
         }
     }
 }
-
-/// No-op startup handler that accepts all connections without authentication.
-struct LiteWireStartupHandler;
-
-impl NoopStartupHandler for LiteWireStartupHandler {}
 
 /// Factory that provides handler instances to pgwire's socket processor.
 struct LiteWireHandlerFactory {
