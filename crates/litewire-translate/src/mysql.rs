@@ -960,6 +960,28 @@ pub fn expand_alter_table(stmt: Statement) -> Result<Vec<Expanded>, TranslateErr
                     )));
                 }
             }),
+            // `ADD [CONSTRAINT] FOREIGN KEY / CHECK / PRIMARY KEY`: SQLite has
+            // no in-place `ADD CONSTRAINT`, so these ride a table rebuild. The
+            // `UNIQUE` / `INDEX` forms are handled below as `CREATE INDEX`.
+            AlterTableOperation::AddConstraint(c)
+                if matches!(
+                    c,
+                    TableConstraint::ForeignKey { .. }
+                        | TableConstraint::Check { .. }
+                        | TableConstraint::PrimaryKey { .. }
+                ) =>
+            {
+                Some(ColumnChange::AddConstraint(c.clone()))
+            }
+            // `DROP FOREIGN KEY <sym>` / `DROP CONSTRAINT <name>` — remove the
+            // named table constraint via a rebuild.
+            AlterTableOperation::DropForeignKey { name }
+            | AlterTableOperation::DropConstraint { name, .. } => {
+                Some(ColumnChange::DropConstraintNamed {
+                    name: name.value.clone(),
+                })
+            }
+            AlterTableOperation::DropPrimaryKey => Some(ColumnChange::DropPrimaryKey),
             _ => None,
         };
         if let Some(change) = column_change {

@@ -27,8 +27,8 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    ColumnDef, ColumnOption, ColumnOptionDef, Expr, Ident, ObjectName, Statement, VisitMut,
-    VisitorMut,
+    ColumnDef, ColumnOption, ColumnOptionDef, Expr, Ident, ObjectName, Statement, TableConstraint,
+    VisitMut, VisitorMut,
 };
 use sqlparser::dialect::SQLiteDialect;
 use sqlparser::parser::Parser;
@@ -67,6 +67,22 @@ pub enum ColumnChange {
         /// The column it goes after; `None` = first.
         after: Option<String>,
     },
+    /// `ADD [CONSTRAINT [name]] {FOREIGN KEY ... | CHECK (...) | PRIMARY KEY
+    /// (...)}`: add a table-level constraint. SQLite has no `ALTER TABLE ADD
+    /// CONSTRAINT`, so it rides a rebuild — the constraint is appended to the
+    /// rebuilt table's definition verbatim (SQLite and Turso accept the
+    /// MySQL-shaped constraint, backtick identifiers included).
+    AddConstraint(TableConstraint),
+    /// `DROP {CONSTRAINT | FOREIGN KEY} <name>`: drop the table-level
+    /// constraint with this name (matched case-insensitively).
+    DropConstraintNamed {
+        /// The constraint / foreign-key symbol to drop.
+        name: String,
+    },
+    /// `DROP PRIMARY KEY`: drop the table's primary key — a table-level
+    /// `PRIMARY KEY (...)` constraint and/or an inline column `PRIMARY KEY`
+    /// option.
+    DropPrimaryKey,
 }
 
 /// A table rebuild that applies MySQL column changes. See the module docs.
@@ -332,11 +348,74 @@ impl ColumnRebuild {
         let mut renames: Vec<(String, String)> = Vec::new();
 
         for change in &self.changes {
+            // Table-level constraint changes act on `create.constraints` (and,
+            // for a dropped primary key, inline column options), not on a named
+            // column, so they are handled before the column-targeting logic.
+            match change {
+                ColumnChange::AddConstraint(c) => {
+                    let mut c = c.clone();
+                    normalize_added_constraint(&mut c);
+                    create.constraints.push(c);
+                    continue;
+                }
+                ColumnChange::DropConstraintNamed { name } => {
+                    let before = create.constraints.len();
+                    create.constraints.retain(|c| {
+                        !constraint_name(c).is_some_and(|n| n.eq_ignore_ascii_case(name))
+                    });
+                    if create.constraints.len() == before {
+                        return Err(unsupported(format!(
+                            "Can't DROP '{name}'; check that it is a constraint on '{}'",
+                            self.table
+                        )));
+                    }
+                    continue;
+                }
+                ColumnChange::DropPrimaryKey => {
+                    let had_table_pk = create
+                        .constraints
+                        .iter()
+                        .any(|c| matches!(c, TableConstraint::PrimaryKey { .. }));
+                    create
+                        .constraints
+                        .retain(|c| !matches!(c, TableConstraint::PrimaryKey { .. }));
+                    let mut had_inline = false;
+                    for (_, col) in &mut cols {
+                        let before = col.options.len();
+                        // Drop the inline `PRIMARY KEY` and any `AUTOINCREMENT`
+                        // that rode on it: SQLite only allows `AUTOINCREMENT`
+                        // on an `INTEGER PRIMARY KEY`, so leaving it once the
+                        // key is gone is a syntax error.
+                        col.options.retain(|o| {
+                            !matches!(
+                                o.option,
+                                ColumnOption::Unique {
+                                    is_primary: true,
+                                    ..
+                                }
+                            ) && !is_autoincrement(&o.option)
+                        });
+                        had_inline |= col.options.len() != before;
+                    }
+                    if !had_table_pk && !had_inline {
+                        return Err(unsupported(format!(
+                            "Can't DROP PRIMARY KEY; '{}' has no primary key",
+                            self.table
+                        )));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let target = match change {
                 ColumnChange::Redefine { old, .. } => old,
                 ColumnChange::Default { column, .. }
                 | ColumnChange::NotNull { column, .. }
                 | ColumnChange::Move { column, .. } => column,
+                // Constraint changes handled above.
+                ColumnChange::AddConstraint(_)
+                | ColumnChange::DropConstraintNamed { .. }
+                | ColumnChange::DropPrimaryKey => unreachable!(),
             };
             if let ColumnChange::Move { after, .. } = change {
                 let from = cols
@@ -411,6 +490,10 @@ impl ColumnRebuild {
                     }
                 }
                 ColumnChange::Move { .. } => {}
+                // Constraint changes were handled before column targeting.
+                ColumnChange::AddConstraint(_)
+                | ColumnChange::DropConstraintNamed { .. }
+                | ColumnChange::DropPrimaryKey => unreachable!(),
             }
         }
         let old_names: Vec<String> = cols.iter().map(|(src, _)| src.clone()).collect();
@@ -486,6 +569,65 @@ fn rename_ident(id: &mut Ident, renames: &[(String, String)]) {
         .find(|(old, _)| old.eq_ignore_ascii_case(&id.value))
     {
         id.value.clone_from(new);
+    }
+}
+
+/// Is this column option an `AUTOINCREMENT` (SQLite dialect-specific)?
+fn is_autoincrement(opt: &ColumnOption) -> bool {
+    matches!(opt, ColumnOption::DialectSpecific(tokens)
+        if tokens.iter().any(|t| t.to_string().eq_ignore_ascii_case("AUTOINCREMENT")))
+}
+
+/// Strip the constraint fields a MySQL `ADD CONSTRAINT` may carry that SQLite /
+/// Turso cannot parse when the constraint is re-emitted inside the rebuilt
+/// `CREATE TABLE`: a foreign-key `index_name` (`FOREIGN KEY idx (c) ...`), a
+/// primary-key `USING`/index type and index options, `[NOT] ENFORCED`, and a
+/// schema-qualified referenced table (SQLite foreign keys are same-database, so
+/// only the last name part is kept).
+fn normalize_added_constraint(c: &mut TableConstraint) {
+    match c {
+        TableConstraint::ForeignKey {
+            index_name,
+            foreign_table,
+            characteristics,
+            ..
+        } => {
+            *index_name = None;
+            *characteristics = None;
+            if foreign_table.0.len() > 1
+                && let Some(last) = foreign_table.0.pop()
+            {
+                foreign_table.0 = vec![last];
+            }
+        }
+        TableConstraint::PrimaryKey {
+            index_name,
+            index_type,
+            index_options,
+            characteristics,
+            ..
+        } => {
+            *index_name = None;
+            *index_type = None;
+            index_options.clear();
+            *characteristics = None;
+        }
+        TableConstraint::Check { enforced, .. } => {
+            *enforced = None;
+        }
+        _ => {}
+    }
+}
+
+/// The declared name of a table constraint, if it has one (`CONSTRAINT <name>
+/// ...`). Used to resolve `DROP CONSTRAINT` / `DROP FOREIGN KEY <name>`.
+fn constraint_name(c: &TableConstraint) -> Option<&str> {
+    match c {
+        TableConstraint::Unique { name, .. }
+        | TableConstraint::PrimaryKey { name, .. }
+        | TableConstraint::ForeignKey { name, .. }
+        | TableConstraint::Check { name, .. } => name.as_ref().map(|i| i.value.as_str()),
+        _ => None,
     }
 }
 
@@ -741,5 +883,187 @@ mod tests {
             }],
         };
         assert!(plan.statements("CREATE TABLE c (a INTEGER)", &[]).is_err());
+    }
+
+    /// Parse a single table-level constraint from a throwaway `CREATE TABLE`.
+    fn constraint(sql: &str) -> TableConstraint {
+        let Statement::CreateTable(mut c) = Parser::parse_sql(
+            &SQLiteDialect {},
+            &format!("CREATE TABLE x (a INTEGER, {sql})"),
+        )
+        .unwrap()
+        .remove(0) else {
+            panic!()
+        };
+        c.constraints.remove(0)
+    }
+
+    #[test]
+    fn add_foreign_key_constraint_rides_a_rebuild() {
+        let plan = ColumnRebuild {
+            table: "posts".into(),
+            changes: vec![ColumnChange::AddConstraint(constraint(
+                "CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE",
+            ))],
+        };
+        let out = plan
+            .statements(
+                "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER)",
+                &[],
+            )
+            .unwrap();
+        let ddl = out[0].to_ascii_uppercase();
+        assert!(ddl.contains("FOREIGN KEY"), "{}", out[0]);
+        assert!(ddl.contains("REFERENCES USERS"), "{}", out[0]);
+        assert!(ddl.contains("ON DELETE CASCADE"), "{}", out[0]);
+        assert!(out[0].contains("fk_user"), "{}", out[0]);
+        // Existing columns still copied over, so rows survive the rebuild.
+        assert!(
+            out[1].starts_with("INSERT INTO \"__litewire_rebuild_posts\""),
+            "{}",
+            out[1]
+        );
+    }
+
+    #[test]
+    fn add_check_constraint_rides_a_rebuild() {
+        let plan = ColumnRebuild {
+            table: "t".into(),
+            changes: vec![ColumnChange::AddConstraint(constraint("CHECK (a > 0)"))],
+        };
+        let out = plan.statements("CREATE TABLE t (a INTEGER)", &[]).unwrap();
+        assert!(
+            out[0].to_ascii_uppercase().contains("CHECK (A > 0)"),
+            "{}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn drop_named_constraint_removes_only_that_one() {
+        let plan = ColumnRebuild {
+            table: "posts".into(),
+            changes: vec![ColumnChange::DropConstraintNamed {
+                name: "fk_user".into(),
+            }],
+        };
+        let out = plan
+            .statements(
+                "CREATE TABLE posts (id INTEGER, user_id INTEGER, \
+                 CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users (id))",
+                &[],
+            )
+            .unwrap();
+        assert!(
+            !out[0].to_ascii_uppercase().contains("FOREIGN KEY"),
+            "dropped FK should be gone: {}",
+            out[0]
+        );
+    }
+
+    #[test]
+    fn drop_unknown_constraint_errors() {
+        let plan = ColumnRebuild {
+            table: "t".into(),
+            changes: vec![ColumnChange::DropConstraintNamed {
+                name: "nope".into(),
+            }],
+        };
+        assert!(plan.statements("CREATE TABLE t (a INTEGER)", &[]).is_err());
+    }
+
+    #[test]
+    fn drop_primary_key_strips_table_and_inline_forms() {
+        for stored in [
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)",
+            "CREATE TABLE t (id INTEGER, v TEXT, PRIMARY KEY (id))",
+        ] {
+            let plan = ColumnRebuild {
+                table: "t".into(),
+                changes: vec![ColumnChange::DropPrimaryKey],
+            };
+            let out = plan.statements(stored, &[]).unwrap();
+            assert!(
+                !out[0].to_ascii_uppercase().contains("PRIMARY KEY"),
+                "PK should be gone for {stored:?}: {}",
+                out[0]
+            );
+        }
+    }
+
+    #[test]
+    fn drop_primary_key_without_one_errors() {
+        let plan = ColumnRebuild {
+            table: "t".into(),
+            changes: vec![ColumnChange::DropPrimaryKey],
+        };
+        assert!(plan.statements("CREATE TABLE t (a INTEGER)", &[]).is_err());
+    }
+
+    /// Dropping the PK of an `INTEGER PRIMARY KEY AUTOINCREMENT` column must
+    /// also drop the `AUTOINCREMENT` — it is valid only on a PK, so leaving it
+    /// behind is a SQLite syntax error.
+    #[test]
+    fn drop_primary_key_strips_autoincrement() {
+        let plan = ColumnRebuild {
+            table: "t".into(),
+            changes: vec![ColumnChange::DropPrimaryKey],
+        };
+        let out = plan
+            .statements(
+                "CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)",
+                &[],
+            )
+            .unwrap();
+        let ddl = out[0].to_ascii_uppercase();
+        assert!(!ddl.contains("PRIMARY KEY"), "{}", out[0]);
+        assert!(!ddl.contains("AUTOINCREMENT"), "{}", out[0]);
+    }
+
+    /// Parse a single `ADD <constraint>` operation with the MySQL dialect, so
+    /// MySQL-only shapes (a foreign-key `index_name`) round-trip into the test.
+    fn mysql_added_constraint(sql: &str) -> TableConstraint {
+        use sqlparser::ast::AlterTableOperation;
+        use sqlparser::dialect::MySqlDialect;
+        let Statement::AlterTable { operations, .. } =
+            Parser::parse_sql(&MySqlDialect {}, &format!("ALTER TABLE x ADD {sql}"))
+                .unwrap()
+                .remove(0)
+        else {
+            panic!()
+        };
+        match operations.into_iter().next().unwrap() {
+            AlterTableOperation::AddConstraint(c) => c,
+            other => panic!("not an AddConstraint: {other:?}"),
+        }
+    }
+
+    /// A foreign key's MySQL `index_name` (`FOREIGN KEY idx (c) ...`, common in
+    /// dumps) and a schema-qualified referenced table are both stripped, since
+    /// SQLite accepts neither.
+    #[test]
+    fn add_foreign_key_normalizes_index_name_and_schema() {
+        let plan = ColumnRebuild {
+            table: "posts".into(),
+            changes: vec![ColumnChange::AddConstraint(mysql_added_constraint(
+                "CONSTRAINT fk FOREIGN KEY fk_idx (user_id) REFERENCES app.users (id)",
+            ))],
+        };
+        let out = plan
+            .statements("CREATE TABLE posts (id INTEGER, user_id INTEGER)", &[])
+            .unwrap();
+        let ddl = &out[0];
+        assert!(
+            !ddl.contains("fk_idx"),
+            "FK index_name should be stripped: {ddl}"
+        );
+        assert!(
+            !ddl.contains("app."),
+            "schema qualifier should be stripped: {ddl}"
+        );
+        assert!(
+            ddl.to_ascii_uppercase().contains("REFERENCES USERS"),
+            "{ddl}"
+        );
     }
 }

@@ -744,3 +744,82 @@ async fn two_client_independent_transactions() {
     drop(a);
     drop(b);
 }
+
+/// `ALTER TABLE ... ADD CONSTRAINT FOREIGN KEY` (and its `DROP FOREIGN KEY`
+/// down-migration) have no in-place SQLite form, so litewire rebuilds the
+/// table. The migration-ORM pattern — add the FK as its own statement after
+/// the table exists — must preserve existing rows and leave the FK in the
+/// stored schema. (SHOW CREATE still omits FKs — a separate gap — so this
+/// reads `sqlite_master` to check the real definition.)
+#[tokio::test]
+async fn alter_table_add_and_drop_foreign_key_rebuilds_and_preserves_rows() {
+    init_tracing();
+    let port = free_port().await;
+    let _server = start_litewire(port).await;
+    let mut conn = connect(port).await;
+
+    conn.query_drop("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO users (id, name) VALUES (1, 'Alice')")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO posts (id, user_id, title) VALUES (10, 1, 'hello')")
+        .await
+        .unwrap();
+
+    conn.query_drop(
+        "ALTER TABLE posts ADD CONSTRAINT fk_posts_user \
+         FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE",
+    )
+    .await
+    .expect("ADD CONSTRAINT FOREIGN KEY must translate to a table rebuild, not fail on SQLite");
+
+    // The row written before the rebuild survived it.
+    let rows: Vec<(i64, i64, String)> = conn
+        .query("SELECT id, user_id, title FROM posts ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(10, 1, "hello".into())]);
+
+    // The FK is now in the stored table definition.
+    let master: Vec<(String,)> = conn
+        .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'")
+        .await
+        .unwrap();
+    let ddl = master[0].0.to_ascii_uppercase();
+    assert!(
+        ddl.contains("FOREIGN KEY"),
+        "stored schema missing FK:\n{}",
+        master[0].0
+    );
+    assert!(ddl.contains("REFERENCES USERS"), "{}", master[0].0);
+    assert!(ddl.contains("ON DELETE CASCADE"), "{}", master[0].0);
+
+    // Down-migration: drop it by name, another rebuild.
+    conn.query_drop("ALTER TABLE posts DROP FOREIGN KEY fk_posts_user")
+        .await
+        .expect("DROP FOREIGN KEY must translate to a table rebuild");
+
+    let master2: Vec<(String,)> = conn
+        .query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'")
+        .await
+        .unwrap();
+    assert!(
+        !master2[0].0.to_ascii_uppercase().contains("FOREIGN KEY"),
+        "FK should be gone after DROP:\n{}",
+        master2[0].0
+    );
+
+    // Rows still present after the second rebuild.
+    let rows2: Vec<(i64,)> = conn
+        .query("SELECT id FROM posts ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(rows2, vec![(10,)]);
+
+    drop(conn);
+}
