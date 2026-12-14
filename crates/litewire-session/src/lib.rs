@@ -240,6 +240,10 @@ pub struct Session {
     /// the rebuilt table's constraints itself before committing.
     fks_suspended: bool,
 
+    /// Foreign-key enforcement was switched off by a rebuild and not yet
+    /// switched back on. Sticky until [`Session::try_restore_fks`] succeeds.
+    fk_restore_pending: bool,
+
     /// Whether the type-fidelity overlay tables have been created on this
     /// session's connection yet. Flipped true by the first
     /// [`Session::ensure_overlay`] so the idempotent DDL runs at most once
@@ -277,6 +281,7 @@ impl Session {
             sql_mode: None,
             in_managed_savepoint: false,
             fks_suspended: false,
+            fk_restore_pending: false,
             overlay_ready: false,
             dialect,
             cache,
@@ -446,6 +451,11 @@ impl Session {
         sql: &str,
         params: &[Value],
     ) -> Result<SessionResult, SessionError> {
+        // A rebuild's foreign-key restore that could not be applied (it was
+        // attempted inside a transaction) is retried here, and surfaces as an
+        // error rather than leaving enforcement silently off.
+        self.try_restore_fks().await?;
+
         // Named-lock calls and `DO` are session operations; one cheap scan
         // for the common case of a statement without them.
         if let Some(plan) = litewire_translate::user_locks::detect(sql, self.dialect) {
@@ -488,54 +498,92 @@ impl Session {
             )));
         }
 
-        // A table rebuild drops and recreates the table, which with foreign
-        // keys enforced would cascade-delete (or be blocked by) the rows of any
-        // table that references it. SQLite's rebuild procedure therefore turns
-        // enforcement off first -- and that has to happen *here*, before any
-        // savepoint or transaction is opened around the rebuild, because
-        // `PRAGMA foreign_keys` is silently ignored once one is open. Inside the
-        // client's own transaction it cannot be changed at all.
-        let suspended_fks = if !self.in_transaction
-            && translated
-                .iter()
-                .any(|r| matches!(r, TranslateResult::RebuildTable(_)))
-        {
-            self.suspend_foreign_keys().await?
-        } else {
-            false
-        };
-        let outcome = self.run_results(&translated, params, count_sql).await;
-        if suspended_fks {
-            self.resume_foreign_keys().await;
-        }
-        outcome
+        self.run_results(&translated, params, count_sql).await
     }
 
-    /// Turn foreign-key enforcement off for the duration of a table rebuild.
+    /// Turn foreign-key enforcement off for the duration of **one** table
+    /// rebuild.
     ///
-    /// Returns `true` when enforcement *was on and has been switched off* (the
-    /// caller must then call [`Session::resume_foreign_keys`] on every exit
-    /// path), and `false` when there is nothing to undo -- the backend does not
-    /// enforce foreign keys (Turso) or it was already off.
+    /// A rebuild drops and recreates the table, which with foreign keys
+    /// enforced would cascade-delete (or be blocked by) the rows of every table
+    /// that references it, so SQLite's rebuild procedure turns enforcement off
+    /// first. `PRAGMA foreign_keys` is silently ignored once a transaction or
+    /// savepoint is open, so this must run *immediately before* the rebuild's
+    /// own savepoint/transaction is opened and is skipped (returns `false`)
+    /// whenever one is already open -- the client's own transaction, or the
+    /// `litewire_ddl` savepoint of an enclosing rebuild batch. The check is made
+    /// at this moment, not once per packet, because a packet such as
+    /// `BEGIN; ALTER TABLE ...` changes `in_transaction` part-way through.
+    ///
+    /// Returns `true` when enforcement *was on and has been switched off*; the
+    /// caller must then call [`Session::finish_fk_suspend`] on every exit path.
+    /// `false` means there is nothing to undo (Turso does not enforce foreign
+    /// keys, enforcement was already off, or it cannot be changed here).
     async fn suspend_foreign_keys(&mut self) -> Result<bool, SessionError> {
+        if self.in_transaction || self.in_managed_savepoint {
+            return Ok(false);
+        }
+        // A restore that failed earlier must succeed before it is suspended
+        // again, or "was on" would be misread as "was off".
+        self.try_restore_fks().await?;
         let prior = self
             .conn
             .set_foreign_keys(false)
             .await
             .map_err(map_backend_err)?;
         self.fks_suspended = prior == Some(true);
+        if self.fks_suspended {
+            self.fk_restore_pending = true;
+        }
         Ok(self.fks_suspended)
     }
 
-    /// Restore the enforcement [`Session::suspend_foreign_keys`] switched off,
-    /// so it never leaks into the rest of the session (or a pooled handle).
-    async fn resume_foreign_keys(&mut self) {
-        self.fks_suspended = false;
-        if let Err(e) = self.conn.set_foreign_keys(true).await {
-            tracing::warn!(error = %e, "could not restore foreign-key enforcement after a table rebuild");
+    /// Re-enable foreign-key enforcement if a rebuild switched it off and it has
+    /// not been restored yet.
+    ///
+    /// The restore is sticky: while it cannot be applied (a transaction is
+    /// open) `fk_restore_pending` stays set, it is retried at the top of every
+    /// later statement and after `COMMIT`/`ROLLBACK`, and the error is returned
+    /// to the client rather than leaving enforcement silently off.
+    async fn try_restore_fks(&mut self) -> Result<(), SessionError> {
+        if !self.fk_restore_pending || self.in_transaction || self.in_managed_savepoint {
+            return Ok(());
+        }
+        match self.conn.set_foreign_keys(true).await {
+            Ok(_) => {
+                self.fk_restore_pending = false;
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not restore foreign-key enforcement after a table rebuild");
+                let mut err = map_backend_err(e);
+                if let SessionError::Db { message, .. } = &mut err {
+                    *message = format!(
+                        "foreign-key enforcement could not be restored after a table rebuild: {message}"
+                    );
+                }
+                Err(err)
+            }
         }
     }
 
+    /// End a rebuild's suspension: restore enforcement and fold a failed
+    /// restore into the result. A failed rebuild's own error wins.
+    async fn finish_fk_suspend(
+        &mut self,
+        suspended: bool,
+        outcome: Result<SessionResult, SessionError>,
+    ) -> Result<SessionResult, SessionError> {
+        if !suspended {
+            return outcome;
+        }
+        self.fks_suspended = false;
+        let restored = self.try_restore_fks().await;
+        match (outcome, restored) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Ok(_), Err(e)) | (Err(e), _) => Err(e),
+        }
+    }
     /// Execute already-translated statements: the overlay-atomic batch path or
     /// the plain statement-by-statement path.
     async fn run_results(
@@ -846,6 +894,10 @@ impl Session {
                     self.in_transaction = true;
                 } else if upper.starts_with("COMMIT") || upper.starts_with("ROLLBACK") {
                     self.in_transaction = false;
+                    // A rebuild inside this transaction could not restore
+                    // foreign keys; now that it has ended, try again (a failure
+                    // resurfaces on the next statement).
+                    let _ = self.try_restore_fks().await;
                 }
                 Ok(SessionResult::Ok(self.ok(0, 0, false)))
             }
@@ -1062,10 +1114,10 @@ impl Session {
                 });
             }
         }
-        self.conn
-            .execute(commit, &[])
-            .await
-            .map_err(map_backend_err)?;
+        if let Err(e) = self.conn.execute(commit, &[]).await {
+            self.abort_rebuild(rollback, nested).await;
+            return Err(map_backend_err(e));
+        }
         tracing::debug!(table = %plan.table, statements = stmts.len(), "ALTER TABLE: table rebuilt");
         Ok(SessionResult::Ok(self.ok(0, 0, false)))
     }
@@ -1099,6 +1151,7 @@ impl Session {
         stmt: &Prepared,
         params: &[Value],
     ) -> Result<SessionResult, SessionError> {
+        self.try_restore_fks().await?;
         match &stmt.special {
             Some(PreparedSpecial::FoundRows { column }) => {
                 let column = column.clone();
@@ -1171,7 +1224,14 @@ impl Session {
                 let sql = meta.to_sqlite_sql_with(&self.session_vars());
                 self.run_translated(&sql, StatementKind::Query, &[]).await
             }
-            TranslateResult::RebuildTable(plan) => self.rebuild_table(plan).await,
+            TranslateResult::RebuildTable(plan) => {
+                // Plain (non-overlay) rebuild: suspend FKs for exactly this
+                // rebuild. Inside a `run_batch_atomically` savepoint or the
+                // client's transaction this is a no-op (the batch handles it).
+                let suspended = self.suspend_foreign_keys().await?;
+                let outcome = self.rebuild_table(plan).await;
+                self.finish_fk_suspend(suspended, outcome).await
+            }
             TranslateResult::Sql(sql) => {
                 let kind = classify(sql);
                 match (
@@ -1201,6 +1261,29 @@ impl Session {
     /// On any failure the savepoint is rolled back and released, leaving the
     /// schema and overlay both unchanged.
     async fn run_batch_atomically(
+        &mut self,
+        results: &[TranslateResult],
+        params: &[Value],
+    ) -> Result<SessionResult, SessionError> {
+        // Suspend FKs for a rebuild in this batch *before* the savepoint opens
+        // (the pragma is ignored once it is), judged against the transaction
+        // state at this moment. Hrana's `set_foreign_keys` is still the trait's
+        // no-op default, so the cascade data-loss bug remains on that backend
+        // pending a follow-up.
+        let suspended = if results
+            .iter()
+            .any(|r| matches!(r, TranslateResult::RebuildTable(_)))
+        {
+            self.suspend_foreign_keys().await?
+        } else {
+            false
+        };
+        let outcome = self.run_batch_in_savepoint(results, params).await;
+        self.finish_fk_suspend(suspended, outcome).await
+    }
+
+    /// The savepoint-wrapped body of [`Session::run_batch_atomically`].
+    async fn run_batch_in_savepoint(
         &mut self,
         results: &[TranslateResult],
         params: &[Value],
@@ -1235,10 +1318,23 @@ impl Session {
         }
 
         self.in_managed_savepoint = false;
-        self.conn
+        if let Err(e) = self
+            .conn
             .execute("RELEASE SAVEPOINT litewire_ddl", &[])
             .await
-            .map_err(map_backend_err)?;
+        {
+            // A failed commit leaves the transaction open; undo it so the
+            // caller's foreign-key restore can actually apply.
+            let _ = self
+                .conn
+                .execute("ROLLBACK TO SAVEPOINT litewire_ddl", &[])
+                .await;
+            let _ = self
+                .conn
+                .execute("RELEASE SAVEPOINT litewire_ddl", &[])
+                .await;
+            return Err(map_backend_err(e));
+        }
         Ok(primary.unwrap_or_else(|| SessionResult::Ok(self.ok(0, 0, false))))
     }
 
