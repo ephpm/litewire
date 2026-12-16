@@ -151,7 +151,7 @@ parking_lot = "0.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
 mysql_async = { version = "0.37", default-features = false, features = ["rustls-tls"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
-tiberius = { version = "0.12", default-features = false, features = ["rustls"] }
+tiberius = { version = "0.12", default-features = false, features = ["rustls", "tds73"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
 # SECURITY (RUSTSEC-2026-0285): opensrv-mysql 0.7.0 (crates.io, latest) pulls

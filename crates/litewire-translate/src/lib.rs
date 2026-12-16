@@ -16,6 +16,7 @@ pub(crate) mod mysql_compat;
 pub mod overlay;
 pub mod postgres;
 pub mod tds;
+pub(crate) mod tds_catalog;
 pub mod types;
 pub mod user_locks;
 
@@ -266,6 +267,14 @@ pub fn translate(sql: &str, dialect: Dialect) -> Result<Vec<TranslateResult>, Tr
         } else {
             Vec::new()
         };
+        // T-SQL `sys.*` catalog views and `OBJECT_*()` functions -> emulation
+        // subqueries, inside the client's own statement (see `tds_catalog`).
+        // SQL Server clients (drizzle-kit, mssql-jdbc) read types from these.
+        let sys_tables = if dialect == Dialect::TDS && tds_catalog::mentions_sys_catalog(sql) {
+            tds_catalog::substitute_sys_catalog(&mut stmt)?
+        } else {
+            Vec::new()
+        };
         // Type-fidelity overlay maintenance (design §5.2/§6.2), read from the
         // statement *before* it is rewritten (declared types and column
         // options are still intact). These run as part of the same
@@ -300,10 +309,9 @@ pub fn translate(sql: &str, dialect: Dialect) -> Result<Vec<TranslateResult>, Tr
             }
         } else {
             let sqlite_sql = emit::emit_statement(&rewritten);
-            results.push(TranslateResult::Sql(catalog::splice(
-                sqlite_sql,
-                &catalog_tables,
-            )));
+            let spliced = catalog::splice(sqlite_sql, &catalog_tables);
+            let spliced = catalog::splice(spliced, &sys_tables);
+            results.push(TranslateResult::Sql(spliced));
         }
     }
 
