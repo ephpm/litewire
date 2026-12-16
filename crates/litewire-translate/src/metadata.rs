@@ -256,22 +256,34 @@ impl MetadataQuery {
                 "SELECT name AS tablename, 'main' AS schemaname FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_litewire\\_%' ESCAPE '\\' ORDER BY name".into()
             }
             Self::PgCatalogColumns { table } => {
+                // Resolve through the shared catalog subquery, not the raw
+                // `pragma_table_info.type`: that path is overlay-first and
+                // anchor-free (`DATA_TYPE` via `data_type_expr`), so on Turso a
+                // `decimal(10,2)` column reports `decimal(10,2)` rather than the
+                // width-dropped, anchor-carrying `REAL decimal` the pragma
+                // returns — the same faithfulness `information_schema.columns`
+                // already serves.
                 format!(
-                    "SELECT '{table}' AS table_name, name AS column_name, \
-                     type AS data_type, \
-                     CASE WHEN \"notnull\" = 1 THEN 'NO' ELSE 'YES' END AS is_nullable, \
-                     dflt_value AS column_default \
-                     FROM pragma_table_info('{table}') ORDER BY cid"
+                    "SELECT {table_lit} AS table_name, COLUMN_NAME AS column_name, \
+                     DATA_TYPE AS data_type, IS_NULLABLE AS is_nullable, \
+                     COLUMN_DEFAULT AS column_default \
+                     FROM ({rows}) AS c ORDER BY ORDINAL_POSITION",
+                    table_lit = sql_str(table),
+                    rows = catalog::column_rows(Tables::One(table)),
                 )
             }
             Self::SysTables => {
                 "SELECT name, 'U' AS type FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '\\_litewire\\_%' ESCAPE '\\' ORDER BY name".into()
             }
             Self::SysColumns { table } => {
+                // Overlay-first, anchor-free `DATA_TYPE` (see `PgCatalogColumns`)
+                // so `sys.columns` reports a Turso column's real declared type
+                // (`decimal(10,2)`, `tinyint(1)`), not the collapsed pragma type.
                 format!(
-                    "SELECT name AS COLUMN_NAME, type AS DATA_TYPE, \
-                     CASE WHEN \"notnull\" = 1 THEN 0 ELSE 1 END AS is_nullable \
-                     FROM pragma_table_info('{table}') ORDER BY cid"
+                    "SELECT COLUMN_NAME, DATA_TYPE, \
+                     CASE WHEN IS_NULLABLE = 'YES' THEN 1 ELSE 0 END AS is_nullable \
+                     FROM ({rows}) AS c ORDER BY ORDINAL_POSITION",
+                    rows = catalog::column_rows(Tables::One(table)),
                 )
             }
         }
@@ -1900,5 +1912,38 @@ mod tests {
         {
             assert_single_statement(&q.as_ref().unwrap().to_sqlite_sql());
         }
+    }
+
+    /// Both `pg_catalog`/`sys.columns` type queries resolve through the shared
+    /// overlay-first subquery, so an affinity anchor never reaches the client
+    /// and a Turso-collapsed width is recovered from `_litewire_columns` (B3).
+    #[test]
+    fn pg_and_sys_columns_resolve_through_overlay() {
+        let pg = MetadataQuery::PgCatalogColumns {
+            table: "widgets".into(),
+        }
+        .to_sqlite_sql();
+        assert!(
+            pg.contains("_litewire_columns"),
+            "pg_catalog columns must join the overlay: {pg}"
+        );
+        assert!(pg.contains("AS data_type"), "{pg}");
+        assert!(
+            !pg.contains("type AS data_type"),
+            "the raw pragma type (which carries the anchor) must not be served: {pg}"
+        );
+
+        let sys = MetadataQuery::SysColumns {
+            table: "widgets".into(),
+        }
+        .to_sqlite_sql();
+        assert!(
+            sys.contains("_litewire_columns"),
+            "sys.columns must join the overlay: {sys}"
+        );
+        assert!(
+            !sys.contains("type AS DATA_TYPE"),
+            "the raw pragma type (which carries the anchor) must not be served: {sys}"
+        );
     }
 }
