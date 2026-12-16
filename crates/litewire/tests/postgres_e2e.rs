@@ -24,6 +24,7 @@ async fn start_litewire(port: u16) -> tokio::task::JoinHandle<()> {
         listen: addr,
         max_connections: 0,
         log_failed_sql: false,
+        semantic_type_inference: false,
     };
     let frontend =
         litewire::litewire_postgres::PostgresFrontend::new(config, std::sync::Arc::new(backend));
@@ -380,10 +381,95 @@ async fn pg_boolean_column() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 2);
-    let active: i64 = rows[0].get(1);
-    assert_eq!(active, 1);
-    let inactive: i64 = rows[1].get(1);
-    assert_eq!(inactive, 0);
+    // Type fidelity: a BOOLEAN column now reflects as the native PG `bool`
+    // OID (16), so it decodes as a Rust `bool` (before, the affinity anchor
+    // made it report as int8). The on-the-wire value tracks the OID.
+    let active: bool = rows[0].get(1);
+    assert!(active);
+    let inactive: bool = rows[1].get(1);
+    assert!(!inactive);
+}
+
+// ── Type fidelity: faithful RowDescription OIDs (design §7.2, item 1) ────────
+
+/// A `SELECT *` over a column of every family reports the PostgreSQL type OID
+/// that a real server would, resolved from each column's faithful declared
+/// type — not the old four-family collapse that reported everything
+/// non-int/real/blob/bool as `text` (OID 25).
+#[tokio::test]
+async fn row_description_oids_are_faithful() {
+    use tokio_postgres::types::Type;
+
+    init_tracing();
+    let port = free_port().await;
+    let _server = start_litewire(port).await;
+    let client = connect(port).await;
+
+    // The design's canonical fidelity table: a char(36)-shaped id, a plain
+    // integer, a fixed-point numeric, a bounded varchar, a boolean, a
+    // timestamp and a jsonb payload.
+    client
+        .batch_execute(
+            "CREATE TABLE fidelity (\
+                 id char(36) PRIMARY KEY, \
+                 n integer, \
+                 price numeric(10,2), \
+                 name varchar(255), \
+                 flag boolean, \
+                 created timestamp, \
+                 payload jsonb\
+             )",
+        )
+        .await
+        .unwrap();
+
+    // Prepare (not execute) so we read the RowDescription the server sends
+    // for the result columns. tokio-postgres exposes the per-column type OID
+    // but not the type modifier, so typmod fidelity is covered by the
+    // litewire-postgres `types` unit tests, not here.
+    let stmt = client
+        .prepare("SELECT id, n, price, name, flag, created, payload FROM fidelity")
+        .await
+        .unwrap();
+
+    let cols = stmt.columns();
+    assert_eq!(cols.len(), 7);
+    assert_eq!(cols[0].type_(), &Type::BPCHAR, "char(36) -> bpchar (conservative)");
+    // Integer widths are not preserved through the SQLite affinity collapse
+    // (an integer column stores as a bare INTEGER affinity), so a plain
+    // `integer` faithfully reflects as int8 — the resolver's integer fallback.
+    assert_eq!(cols[1].type_(), &Type::INT8, "integer -> int8");
+    assert_eq!(cols[2].type_(), &Type::NUMERIC, "numeric(10,2) -> numeric");
+    assert_eq!(cols[3].type_(), &Type::VARCHAR, "varchar(255) -> varchar");
+    assert_eq!(cols[4].type_(), &Type::BOOL, "boolean -> bool");
+    assert_eq!(cols[5].type_(), &Type::TIMESTAMP, "timestamp -> timestamp");
+    assert_eq!(cols[6].type_(), &Type::JSONB, "jsonb -> jsonb");
+}
+
+/// A column whose declared type SQLite collapses to a bare affinity (a plain
+/// `TEXT` / `REAL`) still reflects today's representative OID, and an
+/// expression column with no declared type infers from the first value.
+#[tokio::test]
+async fn row_description_oids_fallbacks() {
+    use tokio_postgres::types::Type;
+
+    init_tracing();
+    let port = free_port().await;
+    let _server = start_litewire(port).await;
+    let client = connect(port).await;
+
+    client
+        .batch_execute("CREATE TABLE fb (t TEXT, r REAL)")
+        .await
+        .unwrap();
+
+    let stmt = client.prepare("SELECT t, r FROM fb").await.unwrap();
+    assert_eq!(stmt.columns()[0].type_(), &Type::TEXT, "text -> text");
+    assert_eq!(stmt.columns()[1].type_(), &Type::FLOAT8, "real -> float8");
+
+    // Expression column, no declared type: inferred from the value.
+    let stmt = client.prepare("SELECT 1 + 2").await.unwrap();
+    assert_eq!(stmt.columns()[0].type_(), &Type::INT8, "int expr -> int8");
 }
 
 // ── Multi-statement & edge cases ───────────────────────────────────────────

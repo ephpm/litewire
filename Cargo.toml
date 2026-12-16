@@ -63,6 +63,16 @@ tokio = { version = "1", features = ["full"] }
 # that breaks the build if the feature disappears.
 opensrv-mysql = { version = "0.7", features = ["tls"] }
 pgwire = "0.28"
+# Typed value encoding for the PostgreSQL frontend's faithful result columns
+# (litewire-postgres). These are already in the lock as pgwire's own
+# `server-api` dependencies (postgres-types `with-chrono-0_4`, rust_decimal
+# `db-postgres`); naming them directly lets `encode_value` build the
+# `NaiveDateTime`/`Decimal`/… that carry a column's declared OID's wire form in
+# BOTH text and binary result format. Versions track pgwire 0.28's pins so no
+# duplicate crate is introduced.
+postgres-types = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+rust_decimal = { version = "1.35", default-features = false, features = ["db-postgres"] }
 
 # SQL parsing. `visitor` provides the derived AST walkers
 # (`visit_expressions_mut`) used by the MySQL LIKE-escape rewrite.

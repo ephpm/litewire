@@ -11,6 +11,10 @@ litewire-backend = { workspace = true }
 litewire-session = { workspace = true }
 litewire-translate = { workspace = true }
 pgwire = { workspace = true }
+postgres-types = { workspace = true }
+chrono = { workspace = true }
+rust_decimal = { workspace = true }
+bytes = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

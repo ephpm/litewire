@@ -299,6 +299,7 @@ impl LiteWire {
                 listen: addr,
                 max_connections: self.max_connections,
                 log_failed_sql: self.log_failed_sql,
+                semantic_type_inference: false,
             };
             let frontend = litewire_postgres::PostgresFrontend::new(config, Arc::clone(backend));
             handles.push(tokio::spawn(async move {

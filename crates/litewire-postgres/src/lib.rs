@@ -6,7 +6,8 @@
 
 mod error_map;
 mod handler;
-mod types;
+mod startup;
+pub mod types;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,13 +16,14 @@ use litewire_backend::{ConnectionLimiter, SharedBackend};
 use litewire_translate::TranslateCache;
 use pgwire::api::NoopErrorHandler;
 use pgwire::api::PgWireServerHandlers;
-use pgwire::api::auth::noop::NoopStartupHandler;
 use pgwire::api::copy::NoopCopyHandler;
 use pgwire::tokio::process_socket;
 use tokio::net::TcpListener;
 use tracing::{debug, info, warn};
 
 use handler::PostgresHandler;
+use startup::LiteWireStartupHandler;
+use types::InferMode;
 
 /// Configuration for the PostgreSQL wire protocol frontend.
 #[derive(Clone, Debug)]
@@ -52,6 +54,13 @@ pub struct PostgresFrontendConfig {
     /// is logged. Enabling it logs the statement raw (an explicit operator
     /// opt-in for diagnostics).
     pub log_failed_sql: bool,
+    /// Opt into **semantic** wire type inference. Off by default
+    /// (conservative), which is the design's `wire_type_inference`
+    /// recommendation: a value SQLite stores as text is reflected under a
+    /// text-shaped OID (a `uuid` column reports `character(36)`, OID 1042,
+    /// not the native `uuid` OID 2950). Turning this on reports the native OID
+    /// where the declared type names it. See [`crate::types::InferMode`].
+    pub semantic_type_inference: bool,
 }
 
 /// PostgreSQL wire protocol frontend.
@@ -88,6 +97,7 @@ impl PostgresFrontend {
         let translate_cache = Arc::new(TranslateCache::default());
         let backend = Arc::clone(&self.backend);
         let log_failed_sql = self.config.log_failed_sql;
+        let infer_mode = InferMode::from_semantic(self.config.semantic_type_inference);
 
         loop {
             let (stream, peer) = match listener.accept().await {
@@ -124,7 +134,8 @@ impl PostgresFrontend {
                 // Released when this task ends, on the same path that drops
                 // the handler and reclaims its session's worker thread.
                 let _slot = slot;
-                let handler = match PostgresHandler::new(be, cache, log_failed_sql).await {
+                let handler = match PostgresHandler::new(be, cache, log_failed_sql, infer_mode).await
+                {
                     Ok(h) => h,
                     Err(e) => {
                         warn!(%peer, "PostgreSQL: failed to open backend session: {e}");
@@ -141,11 +152,6 @@ impl PostgresFrontend {
         }
     }
 }
-
-/// No-op startup handler that accepts all connections without authentication.
-struct LiteWireStartupHandler;
-
-impl NoopStartupHandler for LiteWireStartupHandler {}
 
 /// Factory that provides handler instances to pgwire's socket processor.
 struct LiteWireHandlerFactory {

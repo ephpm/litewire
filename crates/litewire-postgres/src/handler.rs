@@ -4,20 +4,26 @@
 //! crate, translating incoming PostgreSQL SQL to SQLite via `litewire-translate`
 //! and executing against the backend.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::{BufMut, BytesMut};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use futures::stream;
 use pgwire::api::portal::{Format, Portal};
 use pgwire::api::query::{ExtendedQueryHandler, SimpleQueryHandler};
 use pgwire::api::results::{
-    DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldInfo, QueryResponse,
-    Response, Tag,
+    DataRowEncoder, DescribePortalResponse, DescribeStatementResponse, FieldFormat, FieldInfo,
+    QueryResponse, Response, Tag,
 };
 use pgwire::api::stmt::{NoopQueryParser, StoredStatement};
 use pgwire::api::{ClientInfo, Type};
 use pgwire::error::{ErrorInfo, PgWireError, PgWireResult};
 use pgwire::messages::data::DataRow;
+use pgwire::types::ToSqlText;
+use postgres_types::{IsNull, ToSql, to_sql_checked};
+use rust_decimal::Decimal;
 use tracing::{debug, warn};
 
 use litewire_backend::{BackendError, SharedBackend, Value};
@@ -25,7 +31,7 @@ use litewire_session::{Session, SessionError};
 use litewire_translate::{self, Dialect, StatementKind, TranslateCache, TranslateResult, classify};
 
 use crate::error_map;
-use crate::types::sqlite_to_pg_type;
+use crate::types::{InferMode, pg_type_for_decltype};
 
 /// Handler for a single PostgreSQL client connection.
 ///
@@ -50,6 +56,8 @@ pub struct PostgresHandler {
     /// Log the inbound statement with the parser error on a translation
     /// failure. Off by default (see [`crate::PostgresFrontendConfig`]).
     log_failed_sql: bool,
+    /// Conservative vs. semantic wire type inference (see [`crate::types`]).
+    infer_mode: InferMode,
 }
 
 impl PostgresHandler {
@@ -63,6 +71,7 @@ impl PostgresHandler {
         backend: SharedBackend,
         translate_cache: Arc<TranslateCache>,
         log_failed_sql: bool,
+        infer_mode: InferMode,
     ) -> Result<Self, BackendError> {
         let conn = backend.connect().await?;
         let session = Session::with_cache(conn, Dialect::PostgreSQL, translate_cache.clone());
@@ -71,7 +80,15 @@ impl PostgresHandler {
             query_parser: Arc::new(NoopQueryParser::new()),
             translate_cache,
             log_failed_sql,
+            infer_mode,
         })
+    }
+
+    /// The faithful PostgreSQL type OID for a result column: the canonical
+    /// declared type when the backend reports one, else `fallback` (used for
+    /// expression columns, which carry no declared type).
+    fn field_type(&self, decltype: Option<&str>, fallback: impl FnOnce() -> Type) -> Type {
+        pg_type_for_decltype(decltype, self.infer_mode).map_or_else(fallback, |c| c.pg_type)
     }
 
     /// Translate SQL from PostgreSQL dialect to SQLite and classify it.
@@ -143,16 +160,14 @@ impl PostgresHandler {
             .iter()
             .enumerate()
             .map(|(idx, col)| {
-                let pg_type = if col.decltype.is_some() {
-                    sqlite_to_pg_type(col.decltype.as_deref())
-                } else {
-                    // Infer from the first row's actual value.
+                let pg_type = self.field_type(col.decltype.as_deref(), || {
+                    // Expression column: infer from the first row's value.
                     rs.rows
                         .first()
                         .and_then(|row| row.get(idx))
                         .map(value_to_pg_type)
                         .unwrap_or(Type::TEXT)
-                };
+                });
                 FieldInfo::new(
                     col.name.clone(),
                     None,
@@ -294,7 +309,7 @@ impl PostgresHandler {
                         col.name.clone(),
                         None,
                         None,
-                        sqlite_to_pg_type(col.decltype.as_deref()),
+                        self.field_type(col.decltype.as_deref(), || Type::TEXT),
                         format.format_for(idx),
                     )
                 })
@@ -316,15 +331,13 @@ impl PostgresHandler {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let pg_type = if col.decltype.is_some() {
-                        sqlite_to_pg_type(col.decltype.as_deref())
-                    } else {
+                    let pg_type = self.field_type(col.decltype.as_deref(), || {
                         rs.rows
                             .first()
                             .and_then(|row| row.get(idx))
                             .map(value_to_pg_type)
                             .unwrap_or(Type::TEXT)
-                    };
+                    });
                     FieldInfo::new(
                         col.name.clone(),
                         None,
@@ -353,12 +366,37 @@ fn value_to_pg_type(val: &Value) -> Type {
 }
 
 /// Encode a single backend `Value` into a pgwire `DataRowEncoder`.
+///
+/// The column's wire type OID and result-format code both live in `field`; the
+/// backend hands us the raw SQLite storage value (one of five storage classes),
+/// which rarely matches the shape the declared OID advertises. In **text**
+/// format the stored value's own text form is already a valid PostgreSQL
+/// datum, so we pass it through (only `bool` needs the `t`/`f` spelling). In
+/// **binary** format the bytes must match the OID exactly — an `INT2` column
+/// emits two bytes, a `TIMESTAMP` eight microsecond-since-2000 bytes, a
+/// `NUMERIC` its digit-group encoding — so we transcode the storage value into
+/// the Rust type whose `ToSql` writes that OID's wire form. Before this, every
+/// column but `bool`/`int2`/`int4`/`float4` shipped its raw SQLite bytes under
+/// the faithful OID, which a binary-reading client (tokio-postgres defaults to
+/// binary) decoded as garbage or rejected outright.
 fn encode_value(encoder: &mut DataRowEncoder, val: &Value, field: &FieldInfo) -> PgWireResult<()> {
+    let ty = field.datatype();
+    if field.format() == FieldFormat::Binary {
+        encode_binary(encoder, val, ty)
+    } else {
+        encode_text(encoder, val, ty)
+    }
+}
+
+/// Encode a value for the **text** result format. The stored value's natural
+/// text rendering is a valid datum for its column, so this only distinguishes
+/// `bool` (which PostgreSQL spells `t`/`f`); integers print at full width,
+/// which the `atttypmod` the catalog advertises still caps for the client.
+fn encode_text(encoder: &mut DataRowEncoder, val: &Value, ty: &Type) -> PgWireResult<()> {
     match val {
         Value::Null => encoder.encode_field(&None::<i8>),
         Value::Integer(i) => {
-            // Encode based on the declared PG type.
-            if *field.datatype() == Type::BOOL {
+            if *ty == Type::BOOL {
                 encoder.encode_field(&(*i != 0))
             } else {
                 encoder.encode_field(i)
@@ -367,6 +405,295 @@ fn encode_value(encoder: &mut DataRowEncoder, val: &Value, field: &FieldInfo) ->
         Value::Float(f) => encoder.encode_field(f),
         Value::Text(s) => encoder.encode_field(&s.as_str()),
         Value::Blob(b) => encoder.encode_field(&b.as_slice()),
+    }
+}
+
+/// Encode a value for the **binary** result format, transcoding the SQLite
+/// storage value into the wire form the column's OID demands. A value that
+/// cannot be coerced to its declared type (e.g. non-timestamp text in a
+/// `timestamp` column — data SQLite's loose typing allowed) falls back to its
+/// raw storage encoding, i.e. the pre-fidelity behaviour, rather than failing
+/// the row.
+fn encode_binary(encoder: &mut DataRowEncoder, val: &Value, ty: &Type) -> PgWireResult<()> {
+    match val {
+        Value::Null => encoder.encode_field(&None::<i8>),
+        Value::Integer(i) => {
+            let i = *i;
+            // Match the width the OID advertises: the client reads exactly as
+            // many bytes as the type is wide. `as` truncation only loses data
+            // for a value already outside the column's declared range, which
+            // SQLite never enforced on insert.
+            if *ty == Type::BOOL {
+                encoder.encode_field(&(i != 0))
+            } else if *ty == Type::INT2 {
+                encoder.encode_field(&(i as i16))
+            } else if *ty == Type::INT4 {
+                encoder.encode_field(&(i as i32))
+            } else if *ty == Type::NUMERIC {
+                encoder.encode_field(&Decimal::from(i))
+            } else if *ty == Type::FLOAT4 {
+                encoder.encode_field(&(i as f32))
+            } else if *ty == Type::FLOAT8 {
+                encoder.encode_field(&(i as f64))
+            } else {
+                encoder.encode_field(&i)
+            }
+        }
+        Value::Float(f) => {
+            let f = *f;
+            if *ty == Type::FLOAT4 {
+                encoder.encode_field(&(f as f32))
+            } else if *ty == Type::NUMERIC {
+                match Decimal::try_from(f) {
+                    Ok(d) => encoder.encode_field(&d),
+                    Err(_) => encoder.encode_field(&f),
+                }
+            } else {
+                encoder.encode_field(&f)
+            }
+        }
+        Value::Text(s) => encode_text_binary(encoder, s, ty),
+        Value::Blob(b) => encoder.encode_field(&b.as_slice()),
+    }
+}
+
+/// Encode a SQLite `TEXT` value for the binary format under its column's OID.
+/// Temporal/numeric/jsonb/bit/uuid columns store their value as text in SQLite
+/// but demand a typed binary wire form; a parse failure falls back to shipping
+/// the raw text (correct for the text-shaped OIDs, and no worse than the
+/// pre-fidelity behaviour for the rest). Plain `json` needs no transcode — its
+/// binary wire form is the UTF-8 text itself.
+fn encode_text_binary(encoder: &mut DataRowEncoder, s: &str, ty: &Type) -> PgWireResult<()> {
+    if *ty == Type::NUMERIC
+        && let Ok(d) = s.trim().parse::<Decimal>()
+    {
+        return encoder.encode_field(&d);
+    }
+    if *ty == Type::TIMESTAMP
+        && let Some(dt) = parse_naive_datetime(s)
+    {
+        return encoder.encode_field(&dt);
+    }
+    if *ty == Type::TIMESTAMPTZ
+        && let Some(dt) = parse_timestamptz(s)
+    {
+        return encoder.encode_field(&dt);
+    }
+    if *ty == Type::DATE
+        && let Some(d) = parse_naive_date(s)
+    {
+        return encoder.encode_field(&d);
+    }
+    if *ty == Type::TIME
+        && let Some(t) = parse_naive_time(s)
+    {
+        return encoder.encode_field(&t);
+    }
+    if *ty == Type::JSONB {
+        return encoder.encode_field(&PgJsonb(s));
+    }
+    if (*ty == Type::BIT || *ty == Type::VARBIT)
+        && let Some(b) = PgBit::parse(s)
+    {
+        return encoder.encode_field(&b);
+    }
+    if *ty == Type::UUID
+        && let Some(u) = PgUuid::parse(s)
+    {
+        return encoder.encode_field(&u);
+    }
+    encoder.encode_field(&s)
+}
+
+/// Parse a SQLite datetime text (`YYYY-MM-DD HH:MM:SS[.fff]`, optional `T`
+/// separator; a bare date becomes midnight) into a `NaiveDateTime`.
+fn parse_naive_datetime(s: &str) -> Option<NaiveDateTime> {
+    let s = s.trim();
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt);
+        }
+    }
+    NaiveDate::parse_from_str(s, "%Y-%m-%d")
+        .ok()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+}
+
+/// Parse a SQLite date text (`YYYY-MM-DD`) into a `NaiveDate`.
+fn parse_naive_date(s: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()
+}
+
+/// Parse a SQLite time text (`HH:MM:SS[.fff]`) into a `NaiveTime`.
+fn parse_naive_time(s: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(s.trim(), "%H:%M:%S%.f").ok()
+}
+
+/// Parse a SQLite timestamp text into a UTC instant: an RFC 3339 string keeps
+/// its offset; a naive datetime is taken as already-UTC (SQLite's convention).
+fn parse_timestamptz(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    parse_naive_datetime(s).map(|ndt| Utc.from_utc_datetime(&ndt))
+}
+
+/// A SQLite-stored JSON string encoded under the `jsonb` OID: the binary wire
+/// form is a `1` version byte followed by the UTF-8 text (plain `json` has no
+/// version byte and so needs no wrapper).
+#[derive(Debug)]
+struct PgJsonb<'a>(&'a str);
+
+impl ToSql for PgJsonb<'_> {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.put_u8(1);
+        out.put_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::JSONB
+    }
+
+    to_sql_checked!();
+}
+
+impl ToSqlText for PgJsonb<'_> {
+    fn to_sql_text(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.put_slice(self.0.as_bytes());
+        Ok(IsNull::No)
+    }
+}
+
+/// A SQLite-stored bit string (`"1010"`) encoded under the `bit`/`varbit` OID:
+/// the binary wire form is the bit count as `i32` followed by the bits packed
+/// MSB-first into `ceil(n/8)` bytes.
+#[derive(Debug)]
+struct PgBit<'a> {
+    text: &'a str,
+    nbits: i32,
+    bytes: Vec<u8>,
+}
+
+impl<'a> PgBit<'a> {
+    fn parse(s: &'a str) -> Option<Self> {
+        if s.is_empty() || !s.bytes().all(|b| b == b'0' || b == b'1') {
+            return None;
+        }
+        let nbits = i32::try_from(s.len()).ok()?;
+        let mut bytes = vec![0u8; s.len().div_ceil(8)];
+        for (i, b) in s.bytes().enumerate() {
+            if b == b'1' {
+                bytes[i / 8] |= 0x80u8 >> (i % 8);
+            }
+        }
+        Some(Self {
+            text: s,
+            nbits,
+            bytes,
+        })
+    }
+}
+
+impl ToSql for PgBit<'_> {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.put_i32(self.nbits);
+        out.put_slice(&self.bytes);
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::BIT || *ty == Type::VARBIT
+    }
+
+    to_sql_checked!();
+}
+
+impl ToSqlText for PgBit<'_> {
+    fn to_sql_text(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.put_slice(self.text.as_bytes());
+        Ok(IsNull::No)
+    }
+}
+
+/// A SQLite-stored UUID text encoded under the native `uuid` OID (reached only
+/// in semantic inference mode; the conservative default maps `uuid` to
+/// `bpchar` and takes the plain text path). The binary wire form is the 16
+/// decoded bytes; the text form is the stored string unchanged.
+#[derive(Debug)]
+struct PgUuid<'a> {
+    text: &'a str,
+    bytes: [u8; 16],
+}
+
+impl<'a> PgUuid<'a> {
+    fn parse(s: &'a str) -> Option<Self> {
+        let mut bytes = [0u8; 16];
+        let mut idx = 0usize;
+        let mut hi: Option<u8> = None;
+        for c in s.chars() {
+            if c == '-' {
+                continue;
+            }
+            let v = u8::try_from(c.to_digit(16)?).ok()?;
+            match hi {
+                None => hi = Some(v),
+                Some(h) => {
+                    if idx >= 16 {
+                        return None;
+                    }
+                    bytes[idx] = (h << 4) | v;
+                    idx += 1;
+                    hi = None;
+                }
+            }
+        }
+        (idx == 16 && hi.is_none()).then_some(Self { text: s, bytes })
+    }
+}
+
+impl ToSql for PgUuid<'_> {
+    fn to_sql(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.put_slice(&self.bytes);
+        Ok(IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::UUID
+    }
+
+    to_sql_checked!();
+}
+
+impl ToSqlText for PgUuid<'_> {
+    fn to_sql_text(
+        &self,
+        _ty: &Type,
+        out: &mut BytesMut,
+    ) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.put_slice(self.text.as_bytes());
+        Ok(IsNull::No)
     }
 }
 
@@ -749,6 +1076,213 @@ mod tests {
         // Any nonzero integer with BOOL type should encode as true.
         encode_single(&Value::Integer(42), Type::BOOL)
             .expect("encoding nonzero bool should succeed");
+    }
+
+    // ── encode_value: binary transcode (type fidelity) ────────────────────
+
+    fn single_schema(ty: Type, fmt: FieldFormat) -> Arc<Vec<FieldInfo>> {
+        Arc::new(vec![FieldInfo::new("c".into(), None, None, ty, fmt)])
+    }
+
+    /// The `DataRow` body `encode_value` produces for one value/OID/format.
+    fn encoded(val: &Value, ty: Type, fmt: FieldFormat) -> BytesMut {
+        let schema = single_schema(ty, fmt);
+        let field = schema[0].clone();
+        let mut enc = DataRowEncoder::new(schema);
+        encode_value(&mut enc, val, &field).expect("encode");
+        enc.finish().expect("finish").data
+    }
+
+    /// The `DataRow` body produced by encoding a typed reference directly —
+    /// the ground truth for what the OID's wire form should be.
+    fn reference<T: ToSql + ToSqlText>(v: &T, ty: Type, fmt: FieldFormat) -> BytesMut {
+        let schema = single_schema(ty, fmt);
+        let mut enc = DataRowEncoder::new(schema);
+        enc.encode_field(v).expect("encode ref");
+        enc.finish().expect("finish").data
+    }
+
+    fn len_prefixed(payload: &[u8]) -> BytesMut {
+        let mut b = BytesMut::new();
+        b.put_i32(i32::try_from(payload.len()).unwrap());
+        b.put_slice(payload);
+        b
+    }
+
+    #[test]
+    fn binary_timestamp_text_transcodes_to_typed_form() {
+        let v = Value::Text("2024-01-02 03:04:05".into());
+        let want = NaiveDate::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .and_hms_opt(3, 4, 5)
+            .unwrap();
+        assert_eq!(
+            encoded(&v, Type::TIMESTAMP, FieldFormat::Binary),
+            reference(&want, Type::TIMESTAMP, FieldFormat::Binary),
+        );
+        // Decisively not the old raw-text byte stream a binary client choked on.
+        assert_ne!(
+            encoded(&v, Type::TIMESTAMP, FieldFormat::Binary),
+            reference(&"2024-01-02 03:04:05", Type::TIMESTAMP, FieldFormat::Binary),
+        );
+    }
+
+    #[test]
+    fn binary_timestamp_with_fraction_and_t_separator() {
+        let v = Value::Text("2024-01-02T03:04:05.5".into());
+        let want = NaiveDate::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .and_hms_milli_opt(3, 4, 5, 500)
+            .unwrap();
+        assert_eq!(
+            encoded(&v, Type::TIMESTAMP, FieldFormat::Binary),
+            reference(&want, Type::TIMESTAMP, FieldFormat::Binary),
+        );
+    }
+
+    #[test]
+    fn binary_timestamptz_text_transcodes() {
+        let v = Value::Text("2024-01-02 03:04:05".into());
+        let want = Utc.with_ymd_and_hms(2024, 1, 2, 3, 4, 5).unwrap();
+        assert_eq!(
+            encoded(&v, Type::TIMESTAMPTZ, FieldFormat::Binary),
+            reference(&want, Type::TIMESTAMPTZ, FieldFormat::Binary),
+        );
+    }
+
+    #[test]
+    fn binary_date_and_time_transcode() {
+        assert_eq!(
+            encoded(
+                &Value::Text("2024-01-02".into()),
+                Type::DATE,
+                FieldFormat::Binary
+            ),
+            reference(
+                &NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(),
+                Type::DATE,
+                FieldFormat::Binary,
+            ),
+        );
+        assert_eq!(
+            encoded(
+                &Value::Text("03:04:05".into()),
+                Type::TIME,
+                FieldFormat::Binary
+            ),
+            reference(
+                &NaiveTime::from_hms_opt(3, 4, 5).unwrap(),
+                Type::TIME,
+                FieldFormat::Binary,
+            ),
+        );
+    }
+
+    #[test]
+    fn binary_numeric_transcodes_from_text_integer_and_float() {
+        assert_eq!(
+            encoded(
+                &Value::Text("12.34".into()),
+                Type::NUMERIC,
+                FieldFormat::Binary
+            ),
+            reference(
+                &"12.34".parse::<Decimal>().unwrap(),
+                Type::NUMERIC,
+                FieldFormat::Binary,
+            ),
+        );
+        assert_eq!(
+            encoded(&Value::Integer(42), Type::NUMERIC, FieldFormat::Binary),
+            reference(&Decimal::from(42i64), Type::NUMERIC, FieldFormat::Binary),
+        );
+        assert_eq!(
+            encoded(&Value::Float(2.5), Type::NUMERIC, FieldFormat::Binary),
+            reference(
+                &Decimal::try_from(2.5f64).unwrap(),
+                Type::NUMERIC,
+                FieldFormat::Binary,
+            ),
+        );
+    }
+
+    #[test]
+    fn binary_int2_narrows_to_two_bytes() {
+        assert_eq!(
+            encoded(&Value::Integer(1000), Type::INT2, FieldFormat::Binary),
+            reference(&1000i16, Type::INT2, FieldFormat::Binary),
+        );
+    }
+
+    #[test]
+    fn binary_jsonb_prepends_version_byte() {
+        let json = "{\"a\":1}";
+        let mut payload = vec![1u8];
+        payload.extend_from_slice(json.as_bytes());
+        assert_eq!(
+            encoded(&Value::Text(json.into()), Type::JSONB, FieldFormat::Binary),
+            len_prefixed(&payload),
+        );
+    }
+
+    #[test]
+    fn binary_json_is_raw_text() {
+        let json = "{\"a\":1}";
+        assert_eq!(
+            encoded(&Value::Text(json.into()), Type::JSON, FieldFormat::Binary),
+            len_prefixed(json.as_bytes()),
+        );
+    }
+
+    #[test]
+    fn binary_bit_packs_msb_first() {
+        // "1010" → nbits 4, one byte 0b1010_0000.
+        assert_eq!(
+            encoded(&Value::Text("1010".into()), Type::BIT, FieldFormat::Binary),
+            len_prefixed(&[0, 0, 0, 4, 0b1010_0000]),
+        );
+    }
+
+    #[test]
+    fn binary_uuid_semantic_decodes_sixteen_bytes() {
+        let u = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(
+            encoded(&Value::Text(u.into()), Type::UUID, FieldFormat::Binary),
+            len_prefixed(&[
+                0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+                0x00, 0x00,
+            ]),
+        );
+    }
+
+    #[test]
+    fn binary_unparseable_value_falls_back_to_raw_text() {
+        let v = Value::Text("not a date".into());
+        assert_eq!(
+            encoded(&v, Type::TIMESTAMP, FieldFormat::Binary),
+            reference(&"not a date", Type::TIMESTAMP, FieldFormat::Binary),
+        );
+    }
+
+    #[test]
+    fn text_format_timestamp_passes_through_unchanged() {
+        let v = Value::Text("2024-01-02 03:04:05".into());
+        assert_eq!(
+            encoded(&v, Type::TIMESTAMP, FieldFormat::Text),
+            len_prefixed(b"2024-01-02 03:04:05"),
+        );
+    }
+
+    #[test]
+    fn text_format_bool_is_t_or_f() {
+        assert_eq!(
+            encoded(&Value::Integer(1), Type::BOOL, FieldFormat::Text),
+            len_prefixed(b"t"),
+        );
+        assert_eq!(
+            encoded(&Value::Integer(0), Type::BOOL, FieldFormat::Text),
+            len_prefixed(b"f"),
+        );
     }
 
     // ── extract_params ─────────────────────────────────────────────────────
