@@ -554,10 +554,20 @@ fn write_value(buf: &mut BytesMut, val: &Value, tds_type: TdsType) {
             }
             None => write_null(buf, tds_type),
         },
-        TdsType::Decimal { precision, scale } => match as_f64(val) {
-            Some(f) => write_decimal(buf, f, precision, scale),
-            None => write_null(buf, tds_type),
-        },
+        TdsType::Decimal { precision, scale } => {
+            // Prefer an exact string parse (keeps full precision for a decimal
+            // stored as text); fall back to the f64 path for numeric storage.
+            if let Value::Text(s) = val
+                && let Some((positive, magnitude)) = parse_decimal_mantissa(s, scale)
+            {
+                write_decimal_parts(buf, precision, positive, magnitude);
+                return;
+            }
+            match as_f64(val) {
+                Some(f) => write_decimal(buf, f, precision, scale),
+                None => write_null(buf, tds_type),
+            }
+        }
         TdsType::Char { unicode, .. } | TdsType::VarChar { unicode, .. } => {
             let max = matches!(tds_type, TdsType::VarChar { chars: None, .. });
             match as_string(val) {
@@ -633,57 +643,195 @@ fn write_null(buf: &mut BytesMut, tds_type: TdsType) {
     }
 }
 
-/// Write an INTN value of the given byte width (little-endian two's complement).
-fn write_intn(buf: &mut BytesMut, value: i64, bytes: u8) {
+/// Choose the INTN value width that actually represents `value` without loss,
+/// never narrower than the column's declared width. TDS `tinyint` (width 1) is
+/// **unsigned** `0..=255`; `smallint`/`int`/`bigint` (2/4/8) are signed. INTN
+/// row values are self-describing (each carries its own length prefix), so a
+/// value that overflows the declared width widens to 2/4/8 rather than wrapping
+/// — emitting the right number beats silently truncating it to a bogus one.
+fn fit_int_bytes(value: i64, declared: u8) -> u8 {
+    let fits = |w: u8| match w {
+        1 => (0..=255).contains(&value),
+        2 => (i64::from(i16::MIN)..=i64::from(i16::MAX)).contains(&value),
+        4 => (i64::from(i32::MIN)..=i64::from(i32::MAX)).contains(&value),
+        _ => true,
+    };
+    for w in [declared, 2, 4, 8] {
+        if fits(w) {
+            return w;
+        }
+    }
+    8
+}
+
+/// Write an INTN value, widening the declared width if needed so the value is
+/// never silently truncated (little-endian two's complement; width 1 unsigned).
+fn write_intn(buf: &mut BytesMut, value: i64, declared_bytes: u8) {
+    let bytes = fit_int_bytes(value, declared_bytes);
     buf.put_u8(bytes);
     let le = value.to_le_bytes();
     buf.put_slice(&le[..bytes as usize]);
 }
 
-/// Write a DECIMAL/NUMERIC value scaled to `scale` fractional digits.
-fn write_decimal(buf: &mut BytesMut, value: f64, precision: u8, scale: u8) {
+/// Write a DECIMAL/NUMERIC value from an already-scaled sign + magnitude. The
+/// magnitude is saturated to what the on-wire field holds (`4/8/12/16` bytes),
+/// so a value exceeding the declared precision never wraps to a bogus number.
+fn write_decimal_parts(buf: &mut BytesMut, precision: u8, positive: bool, magnitude: u128) {
     let size = decimal_size(precision); // total on-wire length incl. sign byte
     let mag_bytes = (size - 1) as usize; // 4 / 8 / 12 / 16
-    let sign: u8 = u8::from(value >= 0.0);
+    let cap: u128 = if mag_bytes >= 16 {
+        u128::MAX
+    } else {
+        (1u128 << (mag_bytes * 8)) - 1
+    };
+    let magnitude = magnitude.min(cap);
+    buf.put_u8(size);
+    buf.put_u8(u8::from(positive));
+    let le = magnitude.to_le_bytes(); // 16 bytes
+    buf.put_slice(&le[..mag_bytes]);
+}
+
+/// Write a DECIMAL/NUMERIC value scaled to `scale` fractional digits (f64 path;
+/// use [`parse_decimal_mantissa`] + [`write_decimal_parts`] for exact text).
+fn write_decimal(buf: &mut BytesMut, value: f64, precision: u8, scale: u8) {
     let scaled = (value.abs() * 10f64.powi(i32::from(scale))).round();
     let magnitude: u128 = if scaled.is_finite() && scaled >= 0.0 {
         scaled as u128
     } else {
         0
     };
-    buf.put_u8(size);
-    buf.put_u8(sign);
-    let le = magnitude.to_le_bytes(); // 16 bytes
-    buf.put_slice(&le[..mag_bytes]);
+    write_decimal_parts(buf, precision, value >= 0.0, magnitude);
+}
+
+/// Parse a decimal string into a sign and a magnitude scaled to exactly `scale`
+/// fractional digits, without going through `f64` (so `decimal(38,s)` keeps full
+/// precision). Rounds half-up on the first dropped fractional digit. Returns
+/// `None` if the text is not a plain decimal numeral.
+fn parse_decimal_mantissa(s: &str, scale: u8) -> Option<(bool, u128)> {
+    let t = s.trim();
+    let (positive, rest) = match t.strip_prefix('-') {
+        Some(r) => (false, r),
+        None => (true, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let scale = scale as usize;
+    let mut digits = String::with_capacity(int_part.len() + scale);
+    digits.push_str(int_part);
+    let frac_bytes = frac_part.as_bytes();
+    for i in 0..scale {
+        digits.push(if i < frac_bytes.len() {
+            frac_bytes[i] as char
+        } else {
+            '0'
+        });
+    }
+    let trimmed = digits.trim_start_matches('0');
+    // An empty string means all-zero (0); a non-empty string that overflows
+    // `u128` saturates, and `write_decimal_parts` clamps it to the field.
+    let mut magnitude: u128 = if trimmed.is_empty() {
+        0
+    } else {
+        trimmed.parse().unwrap_or(u128::MAX)
+    };
+    // Round half-up using the first dropped fractional digit.
+    if let Some(&d) = frac_bytes.get(scale)
+        && d >= b'5'
+    {
+        magnitude = magnitude.saturating_add(1);
+    }
+    Some((positive, magnitude))
+}
+
+/// The largest byte count a non-MAX (`u16`-length-prefixed) string or binary
+/// value may carry: `0xFFFF` is reserved as the NULL marker, so a real value
+/// tops out one below it.
+const CHARBIN_MAX_LEN: usize = 0xFFFE;
+
+/// Encode a char into a single CP1252 (Windows-1252) byte, if it has one.
+/// ASCII (`0x00..=0x7F`) and the Latin-1 upper range (`0xA0..=0xFF`) map to
+/// their own code point; the `0x80..=0x9F` band holds CP1252's extra
+/// printables (€ ‚ ƒ „ … † ‡ ' ' " " • – — ™ …), which Latin-1 lacks.
+fn cp1252_byte(c: char) -> Option<u8> {
+    match c {
+        '\u{00}'..='\u{7F}' | '\u{A0}'..='\u{FF}' => Some(c as u8),
+        '\u{20AC}' => Some(0x80),
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85),
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
+        '\u{2018}' => Some(0x91),
+        '\u{2019}' => Some(0x92),
+        '\u{201C}' => Some(0x93),
+        '\u{201D}' => Some(0x94),
+        '\u{2022}' => Some(0x95),
+        '\u{2013}' => Some(0x96),
+        '\u{2014}' => Some(0x97),
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99),
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
+        _ => None,
+    }
 }
 
 /// Write a string value: non-PLP (`u16` length + bytes) for a bounded type, or
-/// PLP for a MAX type. `unicode` selects UTF-16LE vs Latin-1/ASCII bytes.
+/// PLP for a MAX type. `unicode` selects UTF-16LE vs CP1252 bytes. A bounded
+/// value longer than the `u16` length field can express is clamped so the
+/// declared length and the bytes written always agree (an over-long value
+/// never desyncs the stream); for Unicode the clamp stays on a code-unit
+/// boundary.
 fn write_string(buf: &mut BytesMut, s: &str, unicode: bool, max: bool) {
     let data: Vec<u8> = if unicode {
         s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect()
     } else {
-        // Non-Unicode BIGCHAR/BIGVARCHAR: emit the codepage bytes. ASCII is a
-        // subset of CP1252; non-Latin-1 characters fall back to '?'.
-        s.chars()
-            .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
-            .collect()
+        // Non-Unicode BIGCHAR/BIGVARCHAR: encode to the declared CP1252
+        // collation; a char CP1252 cannot represent falls back to '?'.
+        s.chars().map(|c| cp1252_byte(c).unwrap_or(b'?')).collect()
     };
     if max {
         write_plp(buf, &data);
     } else {
-        buf.put_u16_le(data.len() as u16);
-        buf.put_slice(&data);
+        let mut n = data.len().min(CHARBIN_MAX_LEN);
+        if unicode {
+            n &= !1; // keep whole UTF-16 code units
+        }
+        buf.put_u16_le(n as u16);
+        buf.put_slice(&data[..n]);
     }
 }
 
-/// Write a binary value: non-PLP for a bounded type, PLP for a MAX type.
+/// Write a binary value: non-PLP for a bounded type, PLP for a MAX type. A
+/// bounded value longer than the `u16` length field is clamped so the declared
+/// length matches the bytes written (never a wrapped length over full data).
 fn write_binary(buf: &mut BytesMut, data: &[u8], max: bool) {
     if max {
         write_plp(buf, data);
     } else {
-        buf.put_u16_le(data.len() as u16);
-        buf.put_slice(data);
+        let n = data.len().min(CHARBIN_MAX_LEN);
+        buf.put_u16_le(n as u16);
+        buf.put_slice(&data[..n]);
     }
 }
 
@@ -781,10 +929,22 @@ fn parse_date(s: &str) -> Option<(i32, u32, u32)> {
     }
 }
 
-/// Parse a `HH:MM:SS[.frac]` time into `10^-scale`-second increments since
-/// midnight.
+/// Strip a trailing timezone designator (`Z`, or a `+HH:MM` / `-HH:MM` offset)
+/// from an ISO8601 time string. The wall-clock time is kept as written, which
+/// is the faithful value for a `TIME`/`DATETIME2` column (neither carries a
+/// zone); this stops a perfectly valid timestamp from parsing to NULL.
+fn strip_tz(t: &str) -> &str {
+    let t = t.trim().trim_end_matches(['Z', 'z']);
+    match t.rfind(['+', '-']) {
+        Some(pos) if pos > 0 => t[..pos].trim_end(),
+        _ => t,
+    }
+}
+
+/// Parse a `HH:MM:SS[.frac]` time (an optional trailing `Z`/offset tolerated)
+/// into `10^-scale`-second increments since midnight.
 fn parse_time(s: &str, scale: u8) -> Option<u64> {
-    let t = s.trim();
+    let t = strip_tz(s);
     let (hms, frac) = match t.split_once('.') {
         Some((a, b)) => (a, Some(b)),
         None => (t, None),
@@ -1221,6 +1381,159 @@ mod tests {
             ]
         );
         assert_eq!(value_bytes(&Value::Null, TdsType::Guid), vec![0]);
+    }
+
+    // ── M1: integer width fitting (no silent narrowing; unsigned tinyint) ────
+
+    #[test]
+    fn intn_width_fits_value_without_truncation() {
+        // tinyint (width 1) is unsigned 0..=255: an in-range value stays 1 byte.
+        assert_eq!(fit_int_bytes(200, 1), 1);
+        assert_eq!(
+            value_bytes(&Value::Integer(200), TdsType::Int { bytes: 1 }),
+            vec![1, 200]
+        );
+        // A negative value cannot be a tinyint byte → widen to signed smallint.
+        assert_eq!(fit_int_bytes(-5, 1), 2);
+        let neg = value_bytes(&Value::Integer(-5), TdsType::Int { bytes: 1 });
+        assert_eq!(neg[0], 2);
+        assert_eq!(i16::from_le_bytes([neg[1], neg[2]]), -5);
+        // 300 overflows a tinyint byte → widen to 2.
+        assert_eq!(fit_int_bytes(300, 1), 2);
+        // Overflowing the declared width widens, never wraps.
+        assert_eq!(fit_int_bytes(5_000_000_000, 4), 8);
+        let big = value_bytes(&Value::Integer(5_000_000_000), TdsType::Int { bytes: 4 });
+        assert_eq!(big[0], 8);
+        assert_eq!(
+            i64::from_le_bytes(big[1..9].try_into().unwrap()),
+            5_000_000_000
+        );
+        // Declared width is never shrunk when the value fits.
+        assert_eq!(fit_int_bytes(1, 8), 8);
+        assert_eq!(fit_int_bytes(1, 4), 4);
+    }
+
+    // ── M3: bounded string/binary length can never desync the stream ─────────
+
+    #[test]
+    fn oversized_bounded_value_length_matches_bytes() {
+        // A value far longer than the u16 length field: the clamped length
+        // prefix must equal the number of value bytes actually written.
+        let huge = "A".repeat(50_000); // 100_000 UTF-16 bytes
+        let bytes = value_bytes(
+            &Value::Text(huge),
+            TdsType::VarChar {
+                unicode: true,
+                chars: Some(4000),
+            },
+        );
+        let declared = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
+        assert_eq!(declared, bytes.len() - 2);
+        assert_eq!(declared, CHARBIN_MAX_LEN & !1); // even, clamped
+        // Binary clamps the same way.
+        let bin = value_bytes(
+            &Value::Blob(vec![0xAB; 80_000]),
+            TdsType::VarBinary { len: Some(8000) },
+        );
+        let blen = u16::from_le_bytes([bin[0], bin[1]]) as usize;
+        assert_eq!(blen, bin.len() - 2);
+        assert_eq!(blen, CHARBIN_MAX_LEN);
+    }
+
+    // ── M3: decimal keeps full precision and saturates instead of wrapping ───
+
+    #[test]
+    fn decimal_mantissa_parses_exactly() {
+        assert_eq!(parse_decimal_mantissa("123.45", 2), Some((true, 12345)));
+        assert_eq!(parse_decimal_mantissa("-0.5", 2), Some((false, 50)));
+        assert_eq!(parse_decimal_mantissa("42", 0), Some((true, 42)));
+        // Half-up rounding on the first dropped digit.
+        assert_eq!(parse_decimal_mantissa("1.005", 2), Some((true, 101)));
+        assert_eq!(parse_decimal_mantissa("1.004", 2), Some((true, 100)));
+        // A 32-digit decimal f64 could never hold, carried exactly.
+        assert_eq!(
+            parse_decimal_mantissa("123456789012345678901234567890.12", 2),
+            Some((true, 12_345_678_901_234_567_890_123_456_789_012))
+        );
+        assert_eq!(parse_decimal_mantissa("not a number", 2), None);
+    }
+
+    #[test]
+    fn decimal_text_value_is_exact() {
+        // decimal(38,2): a value f64 would round is carried byte-exact.
+        let bytes = value_bytes(
+            &Value::Text("123456789012345678901234567890.12".into()),
+            TdsType::Decimal {
+                precision: 38,
+                scale: 2,
+            },
+        );
+        assert_eq!(bytes[0], 17); // size incl. sign
+        assert_eq!(bytes[1], 1); // positive
+        let mag = u128::from_le_bytes(bytes[2..18].try_into().unwrap());
+        assert_eq!(mag, 12_345_678_901_234_567_890_123_456_789_012);
+    }
+
+    #[test]
+    fn decimal_magnitude_saturates_to_field() {
+        // precision 9 → 4 magnitude bytes (cap 2^32-1); an overflowing value
+        // saturates to the cap rather than wrapping to a small wrong number.
+        let mut buf = BytesMut::new();
+        write_decimal_parts(&mut buf, 9, true, 10_000_000_000);
+        let out = buf.to_vec();
+        assert_eq!(out[0], 5); // size incl. sign
+        assert_eq!(out[1], 1);
+        assert_eq!(u32::from_le_bytes(out[2..6].try_into().unwrap()), u32::MAX);
+    }
+
+    // ── M6: ISO8601 timezone designators no longer force NULL ────────────────
+
+    #[test]
+    fn temporal_tolerates_timezone_suffix() {
+        // 'Z' suffix on a datetime.
+        let z = value_bytes(
+            &Value::Text("2000-01-01T12:00:00Z".into()),
+            TdsType::DateTime2 { scale: 7 },
+        );
+        assert_ne!(z, vec![0], "Z-suffixed datetime must not be NULL");
+        let mut t = [0u8; 8];
+        t[..5].copy_from_slice(&z[1..6]);
+        assert_eq!(u64::from_le_bytes(t), 12 * 3600 * 10_000_000);
+        // Numeric offset: the wall-clock time is kept.
+        let off = value_bytes(
+            &Value::Text("2000-01-01 12:00:00+05:00".into()),
+            TdsType::DateTime2 { scale: 7 },
+        );
+        let mut t2 = [0u8; 8];
+        t2[..5].copy_from_slice(&off[1..6]);
+        assert_eq!(u64::from_le_bytes(t2), 12 * 3600 * 10_000_000);
+        // TIME with 'Z'.
+        let tz = value_bytes(&Value::Text("12:00:00Z".into()), TdsType::Time { scale: 0 });
+        assert_eq!(tz[0], 3);
+        let mut t3 = [0u8; 8];
+        t3[..3].copy_from_slice(&tz[1..4]);
+        assert_eq!(u64::from_le_bytes(t3), 43_200);
+    }
+
+    // ── M2: non-Unicode strings encode CP1252, not bare Latin-1 ──────────────
+
+    #[test]
+    fn cp1252_encodes_windows_1252_printables() {
+        assert_eq!(cp1252_byte('€'), Some(0x80));
+        assert_eq!(cp1252_byte('\u{2019}'), Some(0x92)); // right single quote
+        assert_eq!(cp1252_byte('\u{2014}'), Some(0x97)); // em dash
+        assert_eq!(cp1252_byte('é'), Some(0xE9)); // Latin-1 range unchanged
+        assert_eq!(cp1252_byte('A'), Some(0x41));
+        assert_eq!(cp1252_byte('☃'), None); // outside CP1252 → caller uses '?'
+        // The euro sign round-trips to its CP1252 byte, not '?'.
+        let bytes = value_bytes(
+            &Value::Text("€".into()),
+            TdsType::VarChar {
+                unicode: false,
+                chars: Some(255),
+            },
+        );
+        assert_eq!(bytes, vec![1, 0, 0x80]);
     }
 
     #[test]

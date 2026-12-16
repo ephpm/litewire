@@ -488,9 +488,13 @@ fn extended_properties_rows() -> String {
         .to_string()
 }
 
+/// A `sys.<view>` emulation: its canonical name and the builder that produces
+/// its row-source SQL.
+type Emulation = (&'static str, fn() -> String);
+
 /// The emulation builder for `sys.<view>`, if there is one.
-fn emulation_for(view: &str) -> Option<(&'static str, fn() -> String)> {
-    let f: (&'static str, fn() -> String) = match view.to_ascii_lowercase().as_str() {
+fn emulation_for(view: &str) -> Option<Emulation> {
+    let f: Emulation = match view.to_ascii_lowercase().as_str() {
         "schemas" => ("schemas", schemas_rows),
         "database_principals" => ("database_principals", database_principals_rows),
         "tables" => ("tables", tables_rows),
